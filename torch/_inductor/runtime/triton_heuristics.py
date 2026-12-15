@@ -5540,6 +5540,10 @@ def filter_reduction_configs_for_determinism(
     - if there is a tie, pick the config with second largest RBLOCK
     - if there is still a tie, pick the config with second largest num_warps
     - if there is still a tie, pick the config with second largest XBLOCK
+    - for non-INNER persistent reductions (no R0_BLOCK), if the num_warps-first
+      tie-break collapses to a single-element pointwise tile (XBLOCK==1) despite
+      multiple larger XBLOCK candidates, recover by breaking ties by second
+      largest XBLOCK, then second largest num_warps
     """
     configs = unique_configs(configs)
     if len(configs) == 0:
@@ -5588,38 +5592,47 @@ def filter_reduction_configs_for_determinism(
     def _num_warps(c):
         return c.num_warps
 
-    def _pick_second_largest(accessor):
-        nonlocal configs
-        configs = sorted(configs, key=lambda x: accessor(x))
-        if accessor(configs[0]) != accessor(configs[-1]):
-            max_val = accessor(configs[-1])
-            configs = [*filter(lambda x: accessor(x) != max_val, configs)]
-            second_max_val = accessor(configs[-1])
-            configs = [*filter(lambda x: accessor(x) == second_max_val, configs)]
-        return configs
+    def _pick_second_largest(accessor, cfgs):
+        cfgs = sorted(cfgs, key=lambda x: accessor(x))
+        if accessor(cfgs[0]) != accessor(cfgs[-1]):
+            max_val = accessor(cfgs[-1])
+            cfgs = [*filter(lambda x: accessor(x) != max_val, cfgs)]
+            second_max_val = accessor(cfgs[-1])
+            cfgs = [*filter(lambda x: accessor(x) == second_max_val, cfgs)]
+        return cfgs
+
+    def _pick_by_order(cfgs, accessors):
+        for accessor in accessors:
+            if len(cfgs) == 1:
+                return cfgs[0]
+            cfgs = _pick_second_largest(accessor, cfgs)
+        # there is still a tie, pick the first one
+        return cfgs[0]
 
     def _pick_config():
-        nonlocal configs
         if len(configs) == 0:
             raise AssertionError("No configs available for selection")
         if len(configs) == 1:
             return configs[0]
 
-        # break tie by R0_BLOCK
-        configs = _pick_second_largest(_r0_block)
-        if len(configs) == 1:
-            return configs[0]
+        picked = _pick_by_order(configs, (_r0_block, _num_warps, _xblock))
 
-        # break tie by num_warps
-        configs = _pick_second_largest(_num_warps)
-        if len(configs) == 1:
-            return configs[0]
+        # Persistent reductions fix the reduction block at codegen time (no
+        # R0_BLOCK), so num_warps is a coarse clamped function of XBLOCK * rnumel.
+        # When clamped num_warps buckets (e.g. {2, 8} at rnumel=32 or 128 under
+        # ReductionHint.DEFAULT) cause the primary tie-break to collapse to a
+        # single-row tile (XBLOCK==1) despite multiple larger XBLOCK options,
+        # recover by breaking ties on XBLOCK before num_warps.
+        if (
+            not any(_r0_block(c) != -1 for c in configs)
+            and _xblock(picked) == 1
+            and all(v == 1 for k, v in picked.kwargs.items() if k.endswith("BLOCK"))
+            and inductor_meta.get("reduction_hint") != ReductionHint.INNER
+            and len(dict.fromkeys(_xblock(c) for c in configs if _xblock(c) > 1)) >= 2
+        ):
+            return _pick_by_order(configs, (_xblock, _num_warps))
 
-        # break tie by XBLOCK
-        configs = _pick_second_largest(_xblock)
-
-        # there is still a tie, pick the first one
-        return configs[0]
+        return picked
 
     configs = [_pick_config()]
 
