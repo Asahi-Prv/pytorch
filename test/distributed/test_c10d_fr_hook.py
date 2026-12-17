@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from datetime import timedelta
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -1283,6 +1284,63 @@ for backend_name, device_type in FR_HOOK_BACKENDS:
     globals()[f"{backend_name.capitalize()}FlightRecorderHookTest"] = (
         _make_fr_hook_test_class(backend_name, device_type)
     )
+
+
+class DebugInfoWriterFileTest(MultiProcessTestCase):
+    @property
+    def world_size(self):
+        return 1
+
+    def setUp(self):
+        super().setUp()
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "TORCH_FR_BUFFER_SIZE": "2000",
+                "TORCH_FR_DUMP_TEMP_FILE": os.path.join(self.tempdir.name, "trace_"),
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("TORCH_FR_DUMP_DYNAMIC_FILE_NAME", None)
+        self._spawn_processes()
+
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        super().tearDown()
+        try:
+            os.remove(self.file_name)
+        except OSError:
+            pass
+
+    def _init_fake_hook(self):
+        dist.init_process_group("fake", world_size=1, rank=0, store=FakeStore())
+        return FlightRecorderHook.attach(dist.group.WORLD, [0])
+
+    def test_atomic_replace(self):
+        hook = self._init_fake_hook()
+        t = torch.ones(4)
+        dist.all_reduce(t)
+        dump = torch._C._distributed_c10d._dump_fr_trace_file
+        path = os.environ["TORCH_FR_DUMP_TEMP_FILE"] + "0"
+        dirname, basename = os.path.split(path)
+
+        dump(0, backend="fake")
+        ino_before = os.stat(path).st_ino
+        dist.broadcast(t, src=0)
+        dump(0, backend="fake")
+        if os.name == "posix":
+            self.assertNotEqual(os.stat(path).st_ino, ino_before)
+        with open(path, "rb") as f:
+            names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
+        self.assertIn("fake:broadcast", names)
+        self.assertEqual(
+            [n for n in os.listdir(dirname) if n.startswith(f".{basename}.")], []
+        )
+        hook.remove()
 
 
 class _NoResultWork(dist.Work):
