@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include <c10/util/irange.h>
+#include <torch/csrc/utils/disable_torch_function.h>
 #include <torch/csrc/utils/python_numbers.h>
 #include <cstring>
 #include <filesystem>
@@ -76,21 +77,28 @@ CUdeviceptr getPointer(PyObject* obj) {
     // valid nullptr
     return data_ptr;
   }
-  auto ptr = THPObjectPtr{PyObject_GetAttrString(obj, "data_ptr")};
-  TORCH_CHECK(
-      ptr != nullptr,
-      "Pointer argument must be either uint64 or have data_ptr method")
-  auto empty_tuple = THPObjectPtr{PyTuple_New(0)};
-  auto ret = THPObjectPtr{PyObject_Call(ptr, empty_tuple, nullptr)};
-  TORCH_CHECK(
-      THPUtils_checkLong(ret),
-      "data_ptr method of Pointer object must return 64-bit int");
+  if (THPVariable_CheckExact(obj) && !torch::check_has_torch_function(obj)) {
+    data_ptr =
+        reinterpret_cast<CUdeviceptr>(THPVariable_Unpack(obj).data_ptr());
+  } else {
+    static PyObject* const data_ptr_name =
+        PyUnicode_InternFromString("data_ptr");
+    auto ptr = THPObjectPtr{PyObject_GetAttr(obj, data_ptr_name)};
+    TORCH_CHECK(
+        ptr != nullptr,
+        "Pointer argument must be either uint64 or have data_ptr method")
+    auto empty_tuple = THPObjectPtr{PyTuple_New(0)};
+    auto ret = THPObjectPtr{PyObject_Call(ptr, empty_tuple, nullptr)};
+    TORCH_CHECK(
+        THPUtils_checkLong(ret),
+        "data_ptr method of Pointer object must return 64-bit int");
 
 #if defined(USE_ROCM)
-  data_ptr = reinterpret_cast<hipDeviceptr_t>(THPUtils_unpackUInt64(ret));
+    data_ptr = reinterpret_cast<hipDeviceptr_t>(THPUtils_unpackUInt64(ret));
 #else
-  data_ptr = THPUtils_unpackUInt64(ret);
+    data_ptr = THPUtils_unpackUInt64(ret);
 #endif
+  }
 
   if (!data_ptr)
     return data_ptr;

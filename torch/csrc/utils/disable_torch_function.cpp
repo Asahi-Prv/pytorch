@@ -374,7 +374,15 @@ static bool is_basic_python_type(PyTypeObject* tp) {
 }
 
 inline static bool has_torch_function_attr(PyObject* obj) {
-  auto attr = PyObject_FastGetAttrString(obj, "__torch_function__");
+  // The type attribute cache keys on the name object's identity, so use an
+  // interned name rather than a fresh str per lookup.
+  static PyObject* const name =
+      PyUnicode_InternFromString("__torch_function__");
+  PyObject* res = nullptr;
+  if (PyObject_GetOptionalAttr(obj, name, &res) == -1) {
+    PyErr_Clear();
+  }
+  auto attr = py::reinterpret_steal<py::object>(res);
   return (
       attr.ptr() != nullptr && attr.ptr() != torch::disabled_torch_function);
 }
