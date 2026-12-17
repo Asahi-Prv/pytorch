@@ -13,7 +13,11 @@ register_inductor_choices, so its uuid() is part of the cache key. The hook is
 called at codegen, possibly more than once per kernel (e.g. benchmark_fusion).
 It is not called for cooperative reductions, combo kernels, fixed-config
 kernels or native matmul. Configs that cannot launch on the kernel's size hints
-are dropped.
+are dropped. On NVIDIA GPUs, a wide mix-order kernel loops over column chunks:
+it is a REDUCTION kernel, not a PERSISTENT_REDUCTION one, and its configs are
+changed in place (XBLOCK and R0_BLOCK clamped, the kernel's split size added,
+NUM_STAGES set to 1; see Note [Column-chunked mix-order kernels] in
+codegen/simd.py).
 
 The fields of KernelDescriptor and KernelConfig are BC surface. Adding a field
 is not a break; changing or removing one bumps KERNEL_CONFIG_API_VERSION.
@@ -47,7 +51,9 @@ _BLOCK_PREFIXES = ("x", "y", "z0_", "z1_", "r0_", "r1_", "r2_")
 
 class KernelKind(Enum):
     POINTWISE = "pointwise"
-    # Loops over the reduction dimension(s) in blocks.
+    # Loops over the reduction dimension(s) in blocks. Column-chunked mix-order
+    # kernels are of this kind (Note [Column-chunked mix-order kernels] in
+    # codegen/simd.py).
     REDUCTION = "reduction"
     # Loads the whole reduction dimension in one block, so configs have no
     # reduction block sizes.

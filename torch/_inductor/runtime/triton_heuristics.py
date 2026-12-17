@@ -477,6 +477,12 @@ def _could_dynamic_scale_rblock(
         and not inductor_meta.get("deterministic", False)
         and inductor_meta.get("dynamic_scale_rblock", True)
         and not inductor_meta.get("persistent_reduction")
+        # A mix-order kernel sizes its grid and partial sums by RSPLIT_SIZE, which
+        # the scaling would halve: _iter_rblock_scale_candidates takes every kwarg
+        # that starts with "R" as a reduction block. Taking only R*_BLOCK kwargs
+        # there would let it halve R0_BLOCK of a column-chunked kernel instead,
+        # at the cost of the 256 columns per warp of its configs.
+        and not inductor_meta.get("RSPLIT_SIZE")
         and heuristic_type == HeuristicType.REDUCTION
         # Combo kernels with per-subkernel blocks set size_hints=None but
         # carry per-subkernel size hints in combo_grid_meta.
@@ -5667,12 +5673,26 @@ def reduction(
         if "ks" in k:
             num_dynamic += 1
 
-    configs = _reduction_configs(
-        size_hints=size_hints,
-        inductor_meta=inductor_meta,
-        triton_meta=triton_meta,
-        num_dynamic=num_dynamic,
-    )
+    if inductor_meta.get("RSPLIT_SIZE"):
+        # A column-chunked mix-order kernel. Max-autotune adds no configs to these
+        # (apply_rsplit_size adds num_warps variants to persistent mix-order kernels
+        # only).
+        from torch._inductor.heuristics.registry import get_codegen_heuristic
+
+        configs = get_codegen_heuristic(
+            "reduction", triton_meta["device"].type
+        ).get_mix_order_chunked_configs(
+            size_hints=size_hints,
+            inductor_meta=inductor_meta,
+            extra_configs=_add_extra_autotune_configs([], size_hints, inductor_meta),
+        )
+    else:
+        configs = _reduction_configs(
+            size_hints=size_hints,
+            inductor_meta=inductor_meta,
+            triton_meta=triton_meta,
+            num_dynamic=num_dynamic,
+        )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
     configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
