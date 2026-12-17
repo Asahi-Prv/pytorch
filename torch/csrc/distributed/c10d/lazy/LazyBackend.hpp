@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -85,7 +86,7 @@ class LazyBackend : public Backend {
       std::vector<at::Tensor>& tensors,
       int dstRank,
       int tag) override {
-    if (coalescing_active_) {
+    if (coalescing_active_.load(std::memory_order_acquire)) {
       return primary_->send(tensors, dstRank, tag);
     }
     return channelFor(dstRank)->send(tensors, peerInPair(dstRank), tag);
@@ -94,7 +95,7 @@ class LazyBackend : public Backend {
       std::vector<at::Tensor>& tensors,
       int srcRank,
       int tag) override {
-    if (coalescing_active_) {
+    if (coalescing_active_.load(std::memory_order_acquire)) {
       return primary_->recv(tensors, srcRank, tag);
     }
     return channelFor(srcRank)->recv(tensors, peerInPair(srcRank), tag);
@@ -106,11 +107,41 @@ class LazyBackend : public Backend {
   }
   void startCoalescing() override {
     primary_->startCoalescing();
-    coalescing_active_ = true;
+    coalescing_active_.store(true, std::memory_order_release);
   }
   c10::intrusive_ptr<Work> endCoalescing() override {
-    coalescing_active_ = false;
+    coalescing_active_.store(false, std::memory_order_release);
     return primary_->endCoalescing();
+  }
+
+  // Reports the counter of the communicator that would serve the next P2P op:
+  // primary_ while coalescing is active, or the per-peer 2-rank channel
+  // otherwise (so standalone and coalesced P2P maintain separate counters, and
+  // self-P2P outside coalescing returns nullopt).
+  std::optional<uint64_t> getP2PSequenceNumber(int peer, bool isSend)
+      const override {
+    if (coalescing_active_.load(std::memory_order_acquire)) {
+      return primary_->getP2PSequenceNumber(peer, isSend);
+    }
+    c10::intrusive_ptr<T> channel;
+    int self_rank = 0;
+    {
+      std::lock_guard<std::mutex> lk(pair_mu_);
+      if (peer < 0 || peer >= size_ || peer == rank_) {
+        return std::nullopt;
+      }
+      self_rank = rank_;
+      if (auto it = pair_comms_.find(peer); it != pair_comms_.end()) {
+        channel = it->second;
+      }
+    }
+    if (channel) {
+      return channel->getP2PSequenceNumber(self_rank < peer ? 1 : 0, isSend);
+    }
+    // Avoid creating a pair comm eagerly just to read an unstarted counter.
+    return primary_->getP2PSequenceNumber(peer, isSend).has_value()
+        ? std::optional<uint64_t>{0}
+        : std::nullopt;
   }
 
   bool collectivesTimingEnabled() const override {
@@ -348,8 +379,11 @@ class LazyBackend : public Backend {
     // fresh channels lazily against the new membership.
     dropPairComms();
     auto work = primary_->reconfigure(opts);
-    rank_ = primary_->getRank();
-    size_ = primary_->getSize();
+    {
+      std::lock_guard<std::mutex> lk(pair_mu_);
+      rank_ = primary_->getRank();
+      size_ = primary_->getSize();
+    }
     return work;
   }
 
@@ -481,7 +515,9 @@ class LazyBackend : public Backend {
   mutable std::mutex pair_mu_;
   std::unordered_map<int, c10::intrusive_ptr<T>> pair_comms_;
 
-  bool coalescing_active_{false};
+  // Release/acquire so cross-thread getP2PSequenceNumber() reads are ordered
+  // with primary_->startCoalescing()/endCoalescing().
+  std::atomic<bool> coalescing_active_{false};
   std::unordered_map<int64_t, AbortHook> abort_hooks_;
 };
 
