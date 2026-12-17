@@ -7103,7 +7103,15 @@ class Scheduler:
         self._populate_mempool_assignments()
 
         self.nodes = self.fuse_nodes(self.nodes)
-        self.finalize_mix_order_reductions()
+        if config.triton.mix_order_reduction_finalize_pass and any(
+            isinstance(node, FusedMixOrderReductions) for node in self.nodes
+        ):
+            with dynamo_timed(
+                "Scheduler.finalize_mix_order_reductions",
+                log_pt2_compile_event=True,
+                log_waitcounter=True,
+            ):
+                self.finalize_mix_order_reductions()
         if config._post_fusion_custom_pass is not None:
             self.nodes = config._post_fusion_custom_pass(self.nodes)
 
@@ -7419,6 +7427,13 @@ class Scheduler:
     def _has_mempool_nodes(self) -> bool:
         """Check if any nodes are assigned to a user CUDA MemPool."""
         return self._mempool_nodes
+
+    def _assigned_node_mempool(self, node: BaseSchedulerNode) -> tuple[int, int] | None:
+        """Return the memory pool that the assignment pass gave node, or else the
+        one that _get_node_mempool derives from its IR nodes."""
+        if node in self.node_to_mempool:
+            return self.node_to_mempool[node]
+        return self._get_node_mempool(node)
 
     def _get_node_mempool(self, node: BaseSchedulerNode) -> tuple[int, int] | None:
         """Return the CUDA MemPool assigned to a scheduler node.
@@ -8438,6 +8453,12 @@ class Scheduler:
     # that its loops store the partials in the order that these strides read. The
     # output dims in partials.data are ModularIndexing of the column, so nodes whose
     # IR is partials.data skip the test-only raise_on_modular_indexing check.
+    #
+    # A column sum that Inductor did not split gets a new first-stage node instead
+    # (_add_mix_order_second_stages), and becomes its finalize. The loop body of the
+    # new node is the column sum's, over all rows, and codegen uses it as is. Its
+    # IR is the partials IR, so nothing may rebuild the body from the IR
+    # (recompute_size_and_body); codegen checks that the body reduces all rows.
 
     def finalize_mix_order_reductions(self) -> None:
         """Finalize the column sums of mix-order reductions with regular reductions.
@@ -8450,18 +8471,24 @@ class Scheduler:
 
         This runs right after fusion, so that ``_post_fusion_custom_pass`` and
         ``merge_loops`` also see the nodes that ``_redo_fusion`` fuses again.
+        ``Scheduler.__init__`` calls it only if
+        ``triton.mix_order_reduction_finalize_pass`` is on and there is a
+        mix-order reduction.
         """
-        if not config.triton.mix_order_reduction_finalize_pass:
-            return
         nodes = OrderedSet(self.nodes)
         finalized: list[list[SchedulerNode]] = []
+        first_stage_of: dict[str, str] = {}
         for node in list(nodes):
             if isinstance(node, FusedMixOrderReductions):
-                finalizes = self._finalize_mix_order_reduction(node)
+                finalizes = self._finalize_mix_order_reduction(
+                    node, nodes, first_stage_of
+                )
                 if finalizes is not None:
                     finalized.append(finalizes)
         if not finalized:
             return
+        self._add_first_stage_ancestors(nodes, first_stage_of)
+        self._add_first_stage_users(first_stage_of)
         if MixOrderReduction.split_size_autotune_requested():
             log.info(
                 "the split size of %d mix-order reductions is not autotuned: regular "
@@ -8472,6 +8499,10 @@ class Scheduler:
         # Fusion waits until all second stages have their new sizes, because the
         # second stages of different mix-order reductions can share a fused node.
         self._redo_fusion([f for finalizes in finalized for f in finalizes], nodes)
+        for finalizes in finalized:
+            # Fusion already placed the consumers of the other finalizes.
+            if finalizes[0].get_name() in first_stage_of:
+                self._fuse_mix_order_finalize_consumers(finalizes, nodes)
         # Old positions, not min_order: fusion (with the fusion memory timeline) can
         # reorder the nodes.
         position = {
@@ -8498,35 +8529,51 @@ class Scheduler:
         )
 
     def _finalize_mix_order_reduction(
-        self, node: FusedMixOrderReductions
+        self,
+        node: FusedMixOrderReductions,
+        nodes: OrderedSet[BaseSchedulerNode],
+        first_stage_of: dict[str, str],
     ) -> list[SchedulerNode] | None:
         """Give one mix-order reduction second stages that read its partial sums.
 
-        Returns the second stages, or None if the reduction keeps the ATen
+        Split column sums keep their nodes. Unsplit ones get new first stages, and
+        ``nodes`` and ``first_stage_of`` change as _add_mix_order_second_stages
+        says. Returns the second stages, or None if the reduction keeps the ATen
         finalize.
         """
         reductions = [n for n in node.node2.get_nodes() if n.is_reduction()]
         if node.row_groups > 1:
             return self._keep_aten_finalize(node.node1, "it has row groups")
-        if not reductions or not all(
-            MixOrderReduction.is_split_reduction(n) for n in reductions
-        ):
-            return self._keep_aten_finalize(node.node1, "a column sum is not split")
+        if not reductions:
+            return self._keep_aten_finalize(node.node1, "it has no column sums")
+        is_split = [MixOrderReduction.is_split_reduction(n) for n in reductions]
+        if any(is_split) and not all(is_split):
+            return self._keep_aten_finalize(
+                node.node1, "only some column sums are split"
+            )
         numel, rnumel = MixOrderReduction.get_numel_rnumel(node.node1)
         split_size = MixOrderReduction.pick_split_size(node.node1)
         nsplit = CeilDiv(numel, split_size)
         if V.graph.sizevars.statically_known_leq(nsplit, 1):
             return self._keep_aten_finalize(node.node1, "it has one split")
-        finalizes = self._retarget_split_second_stages(
-            reductions, nsplit, rnumel, split_size
-        )
-        if finalizes is None:
-            return None
-        node.mix_order_split_size = split_size
-        # The first stages now write their [nsplit, rnumel] partials buffers.
-        if isinstance(node.node2, FusedSchedulerNode):
-            refresh_group_node_dependencies(node.node2)
-        refresh_group_node_dependencies(node)
+        if all(is_split):
+            finalizes = self._retarget_split_second_stages(
+                reductions, nsplit, rnumel, split_size
+            )
+            if finalizes is None:
+                return None
+            node.mix_order_split_size = split_size
+            # The first stages now write their [nsplit, rnumel] partials buffers.
+            if isinstance(node.node2, FusedSchedulerNode):
+                refresh_group_node_dependencies(node.node2)
+            refresh_group_node_dependencies(node)
+        else:
+            finalizes = self._add_mix_order_second_stages(
+                node, reductions, nsplit, rnumel, split_size, nodes, first_stage_of
+            )
+            if finalizes is None:
+                return None
+            counters["inductor"]["mix_order_sched_finalize_new_stage"] += len(finalizes)
         counters["inductor"]["mix_order_sched_finalize"] += len(finalizes)
         counters["inductor"]["mix_order_sched_finalize_nodes"] += 1
         return finalizes
@@ -8793,6 +8840,296 @@ class Scheduler:
             if len(fused) > 1:
                 counters["inductor"]["mix_order_sched_finalize_fusions_undone"] += 1
 
+    def _add_mix_order_second_stages(
+        self,
+        node: FusedMixOrderReductions,
+        reductions: list[BaseSchedulerNode],
+        nsplit: sympy.Expr,
+        rnumel: sympy.Expr,
+        split_size: int,
+        nodes: OrderedSet[BaseSchedulerNode],
+        first_stage_of: dict[str, str],
+    ) -> list[SchedulerNode] | None:
+        """Split unsplit column reductions into mix-order partials and a finalize.
+
+        Each reduction keeps its node, output buffer and users, but now reduces a
+        new partials buffer, which a new first-stage node in the mix-order kernel
+        writes. ``node`` in ``nodes`` becomes a new mix-order node with these first
+        stages, and the reductions and the node2 epilogues move out of it into
+        ``nodes``. _fuse_mix_order_finalize_consumers then fuses a consumer into a
+        finalize only if it reads that one finalize and nothing else new, and if
+        ``can_fuse`` and the cycle check allow it; the other consumers stay separate
+        kernels.
+        ``first_stage_of`` gets the name of each new first stage, by the name of
+        its reduction. Returns the reductions, now finalizes, or None if the
+        mix-order reduction keeps the ATen finalize.
+        """
+        columns: list[tuple[SchedulerNode, ComputedBuffer, ir.Reduction]] = []
+        for r in reductions:
+            if not (
+                isinstance(r, SchedulerNode)
+                and isinstance(r.node, ComputedBuffer)
+                and isinstance(r.node.data, ir.Reduction)
+                and r.node.data.reduction_type in ("sum", "prod")
+                and len(r.get_outputs()) == 1
+            ):
+                return self._keep_aten_finalize(
+                    r, "a column sum is not a sum or prod with one output"
+                )
+            if r.get_outputs()[0].get_mutations():
+                return self._keep_aten_finalize(
+                    r, "the output of a column sum is mutated"
+                )
+            if len(
+                r.node.get_size()
+            ) == 0 or not V.graph.sizevars.statically_known_equals(
+                sympy_product(r.node.get_size()), rnumel
+            ):
+                return self._keep_aten_finalize(
+                    r, "a column sum does not have one output per column"
+                )
+            columns.append((r, r.node, r.node.data))
+        epilogues = [n for n in node.node2.get_nodes() if not n.is_reduction()]
+        if not all(isinstance(e, SchedulerNode) for e in epilogues):
+            return self._keep_aten_finalize(
+                node.node1, "an epilogue is not a SchedulerNode"
+            )
+        # Fusion prunes ordering-only dependencies on the nodes of a fused node
+        # (_prune_redundant_deps), and taking the mix-order node apart would lose
+        # them.
+        if self._has_ordering_only_user(node):
+            return self._keep_aten_finalize(node.node1, "it has an ordering-only user")
+        finalizes: list[
+            tuple[
+                SchedulerNode,
+                ComputedBuffer,
+                ir.Reduction,
+                ir.Layout,
+                list[sympy.Expr],
+            ]
+        ] = []
+        for r, finalize, data in columns:
+            # The loop body that the first stage built below will get, from the
+            # same reduction with a contiguous layout of its rank.
+            probe = ir.ComputedBuffer(
+                name=finalize.get_name(),
+                layout=ir.FixedLayout(
+                    finalize.get_device_or_error(),
+                    torch.float32,
+                    list(finalize.get_size()),
+                ),
+                data=data,
+            )
+            _, body = probe.simplify_and_reorder()
+            strides = (
+                None
+                if body is None
+                else MixOrderReduction.partials_strides(
+                    body, probe.get_name(), probe.get_layout()
+                )
+            )
+            if strides is None:
+                return self._keep_aten_finalize(
+                    r, "the layout of its partial sums is not known"
+                )
+            finalizes.append((r, finalize, data, probe.get_layout(), strides))
+
+        first_stages: list[BaseSchedulerNode] = []
+        for r, finalize, data, layout, strides in finalizes:
+            size = list(finalize.get_size())
+            device = finalize.get_device_or_error()
+            # The node gets the loop body of the column reduction, which mix-order
+            # codegen uses as is, from a layout of its rank. The layout and data
+            # set below then describe the buffer; see Note [Mix-order partials
+            # buffers].
+            with (
+                ir.IRNode.current_origins(finalize.origins),
+                ir.IRNode.current_stream_idx(finalize.stream_idx),
+                ir.IRNode.current_mempool(finalize.get_mempool()),
+            ):
+                partials = ir.ComputedBuffer(
+                    name=None,
+                    layout=ir.FixedLayout(
+                        device, torch.float32, [size[0] * nsplit, *size[1:]]
+                    ),
+                    data=data,
+                )
+            partials.name = V.graph.register_buffer(partials)
+            V.graph.register_operation(partials)
+            record = MixOrderPartials(
+                self._mix_order_partials_data(
+                    data,
+                    data.inner_fn,
+                    size,
+                    data.reduction_ranges,
+                    [nsplit, rnumel],
+                    split_size,
+                    strides,
+                ),
+                layout,
+                strides,
+            )
+            self.mix_order_partials_buffers[partials.get_name()] = record
+            first = self.create_scheduler_node(partials)
+            partials.replace_data(
+                record.data, ir.FixedLayout(device, torch.float32, [nsplit, rnumel])
+            )
+            # The pass runs after the stream, mempool, mutation and dependency
+            # bookkeeping, so the new node takes them from the reduction whose reads
+            # it does, including its ordering-only dependencies.
+            first.update_mutated_names(r.mutation_renames)
+            first.set_read_writes(
+                first.read_writes.with_read(
+                    OrderedSet(
+                        dep
+                        for dep in r.read_writes.reads
+                        if isinstance(dep, (WeakDep, StarDep))
+                    )
+                )
+            )
+            self._set_up_late_node(first, r)
+            self._copy_stream_and_mempool(first, r)
+            for buf in first.get_outputs():
+                buf.set_users([NodeUser(r)])
+            first_stages.append(first)
+
+            finalize.replace_data(
+                self._mix_order_finalize_data(
+                    data, partials.get_name(), size, nsplit, rnumel, strides
+                )
+            )
+            r.recompute_after_ir_change()
+            r.ancestors |= first.get_operation_names()
+            first_stage_of[r.get_name()] = first.get_name()
+
+        node2 = (
+            first_stages[0]
+            if len(first_stages) == 1
+            else FusedSchedulerNode(self, first_stages)
+        )
+        mix_node = FusedMixOrderReductions(
+            node.node1, node2, row_groups=node.row_groups, split_size=split_size
+        )
+        self.name_to_fused_node.update(
+            {n.get_name(): mix_node for n in mix_node.get_nodes()}
+        )
+        self._copy_stream_and_mempool(mix_node, node)
+
+        moved: list[BaseSchedulerNode] = [*reductions, *epilogues]
+        for n in moved:
+            self.name_to_fused_node[n.get_name()] = n
+        nodes.discard(node)
+        nodes.add(mix_node)
+        nodes.update(moved)
+
+        return [r for r, _, _, _, _ in finalizes]
+
+    def _set_up_late_node(
+        self, node: BaseSchedulerNode, reference: BaseSchedulerNode
+    ) -> None:
+        """Give node, made after Scheduler.__init__ set the orders, input distances
+        and ancestors, those of reference, and register its name and output buffers.
+        The caller sets the users of the buffers, and the stream and memory pool."""
+        node.min_order = reference.min_order
+        node.max_order = reference.max_order
+        node.min_input_distance = reference.min_input_distance
+        node.max_input_distance = reference.max_input_distance
+        node.ancestors = OrderedSet(reference.ancestors)
+        self.name_to_node[node.get_name()] = node
+        self.name_to_fused_node[node.get_name()] = node
+        for buf in node.get_outputs():
+            self.name_to_buf[buf.get_name()] = buf
+
+    def _copy_stream_and_mempool(
+        self, node: BaseSchedulerNode, reference: BaseSchedulerNode
+    ) -> None:
+        """Give node, made after _populate_stream_assignments and
+        _populate_mempool_assignments, the stream and memory pool of reference."""
+        stream = self.get_node_stream(reference)
+        mempool = self._assigned_node_mempool(reference)
+        self.node_to_stream[node] = stream
+        self.node_to_mempool[node] = mempool
+        for buf_name in node.get_buffer_names():
+            self.buff_to_stream[buf_name] = stream
+            self.buff_to_mempool[buf_name] = mempool
+
+    @staticmethod
+    def _add_first_stage_ancestors(
+        nodes: OrderedSet[BaseSchedulerNode], first_stage_of: dict[str, str]
+    ) -> None:
+        """Keep ancestors transitively closed after _add_mix_order_second_stages:
+        each node that depends on a finalize also depends on its new first stage."""
+        if not first_stage_of:
+            return
+        for top in nodes:
+            for n in OrderedSet([top, *top.get_nodes()]):
+                added = OrderedSet(
+                    first for r, first in first_stage_of.items() if r in n.ancestors
+                )
+                if added:
+                    n.ancestors |= added
+
+    def _add_first_stage_users(self, first_stage_of: dict[str, str]) -> None:
+        """Make the buffer users match the reads after _add_mix_order_second_stages:
+        each new first stage replaces its reduction as the user of the buffers
+        whose reads it took over, and joins it on the buffers of the ordering-only
+        dependencies that both have."""
+        if not first_stage_of:
+            return
+        reads = {
+            r: OrderedSet(dep.name for dep in self.name_to_node[r].read_writes.reads)
+            for r in first_stage_of
+        }
+        for buf in itertools.chain(
+            self.name_to_buf.values(), self.name_to_donated_buffer.values()
+        ):
+            if not any(use.get_name() in first_stage_of for use in buf.users):
+                continue
+            users: list[NodeUser] = []
+            for use in buf.users:
+                r = use.get_name()
+                if r not in first_stage_of:
+                    users.append(use)
+                    continue
+                first = self.name_to_node[first_stage_of[r]]
+                if buf.get_name() in reads[r]:
+                    users.append(use)
+                    if buf.get_name() in first.get_buffer_names():
+                        continue
+                users.append(NodeUser(first, is_weak=use.is_weak))
+            buf.set_users(users)
+
+    def _fuse_mix_order_finalize_consumers(
+        self, finalizes: list[SchedulerNode], nodes: OrderedSet[BaseSchedulerNode]
+    ) -> None:
+        """Fuse the pointwise consumers of each finalize into it, as for any reduction.
+
+        A consumer that reads several finalizes, or depends on anything the
+        finalize does not, stays separate, so that the finalizes of one mix-order
+        node stay independent of each other, as combo kernels need. For the same
+        reason this does not call fuse_nodes, as _redo_fusion does: a consumer of
+        a fused consumer stays separate too, and there is no loop reordering or
+        benchmark_fusion.
+        """
+        finalize_bufs = OrderedSet(b for f in finalizes for b in f.get_buffer_names())
+        for finalize in finalizes:
+            for buf in finalize.get_outputs():
+                for user in list(buf.users):
+                    if isinstance(user.node, OutputNode) or user.is_weak:
+                        continue
+                    producer = self.name_to_fused_node[finalize.get_name()]
+                    consumer = self.name_to_fused_node[user.node.get_name()]
+                    if consumer is producer or consumer.is_reduction():
+                        continue
+                    if len(consumer.used_buffer_names() & finalize_bufs) != 1:
+                        continue
+                    if not (
+                        consumer.ancestors - producer.get_operation_names()
+                        <= producer.ancestors
+                    ):
+                        continue
+                    self.fuse_if_speedup(producer, consumer, lambda: True, nodes)
+
     def _replace_node(
         self,
         out_buffer: ir.OperationBuffer,
@@ -8804,8 +9141,7 @@ class Scheduler:
         new_scheduler_node = self.create_scheduler_node(out_buffer)
 
         self.nodes[i] = new_scheduler_node
-        self.name_to_node[node.get_name()] = new_scheduler_node
-        self.name_to_fused_node[node.get_name()] = new_scheduler_node
+        self._set_up_late_node(new_scheduler_node, node)
 
         # We need to reflect the mutation renames that were recorded in the original node
         mutation_renames = {}
@@ -8826,17 +9162,13 @@ class Scheduler:
         for new_out, old_out in zip(
             new_scheduler_node.get_outputs(), node.get_outputs()
         ):
-            self.name_to_buf[old_out.get_name()] = new_out
             new_out.users = old_out.users
-
-        new_scheduler_node.min_order = node.min_order
-        new_scheduler_node.max_order = node.max_order
-        new_scheduler_node.ancestors = node.ancestors
         new_scheduler_node.last_usage = node.last_usage
 
-        mempool = self.node_to_mempool.get(node)
-        if node not in self.node_to_mempool:
-            mempool = self._get_node_mempool(node)
+        # No stream is set here: distributed autotune replaces nodes before
+        # node_to_stream exists, and get_node_stream derives the stream of a node
+        # that it does not know yet.
+        mempool = self._assigned_node_mempool(node)
         # If replacement happens before _populate_mempool_assignments, the
         # later population pass must be able to recover the preserved context
         # from the replacement IR node itself.
@@ -9715,7 +10047,7 @@ class Scheduler:
         # Propagate stream assignment to the fused node so that subsequent
         # fusion rounds still respect stream boundaries.
         self.node_to_stream[node3] = self.get_node_stream(node1)
-        self.node_to_mempool[node3] = self.node_to_mempool.get(node1)
+        self.node_to_mempool[node3] = self._assigned_node_mempool(node1)
 
         return node3
 
