@@ -134,7 +134,11 @@ bool {op}_{key_lc}_covers({params}) {{
 }}
 """
 
-COVERS_REG_TMPL = '  m.def("{schema}", &::{op}_{key_lc}_covers);'
+# Coverage reads tensor metadata. Resolving lazy bits here can re-enter copy_.
+COVERS_REG_TMPL = """  m.def("{schema}", &::{op}_{key_lc}_covers);
+  for (auto key : {{c10::DispatchKey::Conjugate, c10::DispatchKey::Negative, c10::DispatchKey::ZeroTensor}}) {{
+    m.impl("covers_{op}", torch::dispatch(key, torch::CppFunction::makeFallthrough()));
+  }}"""
 
 
 from tools.native_aot import toolchains
@@ -423,7 +427,8 @@ def gen_op(
     helpers = textwrap.dedent((helpers_fn() or "").rstrip())
     # Only kinds whose exported ABI takes i32 extents need the size gate. ANY
     # narrowing kind among this op's points is enough: any point may be selected.
-    narrows = any(
+    # Split declarations preflight the actual launch views.
+    narrows = not getattr(d, "SPLITS_INPUTS", False) and any(
         toolchains.get_toolchain(sc["kind"]).NARROWS_SHAPES_TO_INT32 for sc in sidecars
     )
     covers_fn = covers_reg = ""
