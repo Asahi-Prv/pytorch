@@ -560,7 +560,11 @@ class BackendFeature(Enum):
     # Inductor avoids ModularIndexing/FloorDiv (InductorChoices.use_modular_indexing).
     PREFER_AFFINE_INDEXING = auto()
     # The backend's scheduling implements codegen_mix_order_reduction and may
-    # decline a pair in can_fuse_mix_order. Read on CUDA and XPU only.
+    # decline a pair in can_fuse_mix_order. Read on CUDA and XPU only. If
+    # Scheduler.finalize_mix_order_reductions gives a FusedMixOrderReductions a
+    # mix_order_split_size, codegen must use that split size and store the partial
+    # sums of program s at row s of each float32 [nsplit, rnumel] first-stage buffer
+    # (see Note [Mix-order partials buffers] in scheduler.py).
     MIX_ORDER_REDUCTION = auto()
     # The backend emits online_softmax_reduce, which prepare_softmax_online
     # lowers to, scalar and split into (max, sum) partials. Read on CUDA and XPU.

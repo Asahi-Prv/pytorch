@@ -899,7 +899,12 @@ class ComboKernelTests(TestCase):
 
     @requires_gpu_and_triton
     @unittest.skipIf(torch._inductor.config.cpp_wrapper, "needs mix order reduction")
-    @torch._inductor.config.patch("triton.mix_order_reduction", True)
+    @torch._inductor.config.patch(
+        {
+            "triton.mix_order_reduction": True,
+            "triton.mix_order_reduction_finalize_pass": True,
+        }
+    )
     def test_fuse_mix_order_reductions_combo_kernels(self):
         def fn(x, y, z):
             # FusedMixOrderReductions produces row_sum (buf0)
@@ -922,12 +927,16 @@ class ComboKernelTests(TestCase):
         ]
         out_eager = fn(*inps)
         fn_c = torch.compile(fn)
+        counters.clear()
         out_compiled, code = run_and_get_code(fn_c, *inps)
         self.assertEqual(out_eager, out_compiled)
         # [row_sum, col_sum] will became 1 kernel MixOrderReductionGrid
+        # [col_sum] a second-stage kernel finalizes its partial sums if the pass
+        # finalizes col_sum, which it does if Inductor splits col_sum
         # [row_sum_reduced] will become a separate kernel due to the consumer
         # [y_sum, z_sum] will become a combo kernel
-        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
+        finalized = counters["inductor"]["mix_order_sched_finalize"]
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3 + finalized)
 
     @requires_gpu_and_triton
     def test_combo_kernel_scalar_store_broadcast(self):
