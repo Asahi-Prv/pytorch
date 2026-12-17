@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import warnings
 from contextlib import nullcontext
 from typing import Annotated, Any, TYPE_CHECKING
 
@@ -31,6 +33,150 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from torch._native.cutedsl.types import MathFn, NumericType, Scalar
+
+
+SCALAR_CAPTURE_CASES: tuple[tuple[str, str], ...] = (
+    ("cpu", "dense"),
+    ("cuda", "dense"),
+    ("python", "dense"),
+    ("cpu", "left"),
+    ("cpu", "tail"),
+    ("cpu", "rowgap"),
+    ("cpu", "strided"),
+    ("cpu", "scalar"),
+    ("python", "scalar"),
+    ("cpu", "bool"),
+    ("cpu", "int16"),
+    ("cpu", "int64_large"),
+    ("cpu", "uint64_large"),
+    ("cpu", "nonfinite"),
+    ("cpu", "empty"),
+    ("cpu", "resize"),
+)
+
+
+def _check_scalar_capture(
+    device: str, dtype: torch.dtype, op: str, kind: str, case: str = "dense"
+) -> None:
+    from torch.profiler import profile, ProfilerActivity
+
+    check = TestCase()
+    if (
+        torch.cuda.get_device_capability(device)
+        not in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
+    ):
+        check.skipTest("pointwise overrides require a supported architecture")
+    disabled = torch.backends.python_native.cutedsl.disabled
+    fn = getattr(torch, op.partition(".")[0])
+    kwargs = {"alpha": 0.375} if op == "add.Tensor" else {}
+    host = kind != "cuda"
+    value = (
+        (1 << 62) + (1 << 38) + 1
+        if case == "int64_large"
+        else (1 << 63) + (1 << 39) + 1
+        if case == "uint64_large"
+        else float("nan")
+        if case == "nonfinite"
+        else 1.00261
+        if op == "add.Tensor"
+        else 1.00196
+    )
+    shape = (
+        ()
+        if case == "scalar"
+        else (0 if case == "empty" else 17 if case == "tail" else 32,)
+    )
+    with disabled():
+        x = torch.full(
+            shape, 0.0 if op == "add.Tensor" else 128.0, device=device, dtype=dtype
+        )
+        if case in ("rowgap", "strided"):
+            x = torch.full(
+                (4, 24),
+                0.0 if op == "add.Tensor" else 128.0,
+                device=device,
+                dtype=dtype,
+            )
+            x = x[:, :8] if case == "rowgap" else x[:, ::3]
+        scalar_dtype = (
+            getattr(
+                torch, "bool" if case == "bool_left" else case.removesuffix("_large")
+            )
+            if case in ("bool", "int16", "bool_left", "int64_large", "uint64_large")
+            else dtype
+            if case == "scalar"
+            else torch.float64
+            if host
+            else dtype
+        )
+        scalar = torch.tensor(
+            value, device="cpu" if host else device, dtype=scalar_dtype
+        )
+        value = scalar.item()
+        other = value if kind == "python" else scalar
+        target = (
+            torch.empty(0, dtype=dtype, device=device)
+            if case == "resize"
+            else torch.empty_like(x)
+        )
+
+    def evaluate(
+        other: torch.Tensor | float, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        args = (other, x) if case in ("left", "bool_left") else (x, other)
+        if op == "rsub.Tensor":
+            return fn(*args, **kwargs)
+        return fn(*args, out=out, **kwargs)
+
+    if case in ("bool", "bool_left") and op in ("sub.Tensor", "rsub.Tensor"):
+        with disabled(), check.assertRaises(RuntimeError) as native_error:
+            evaluate(other)
+        with check.assertRaisesRegex(
+            RuntimeError, re.escape(str(native_error.exception))
+        ):
+            evaluate(other, target)
+        return
+    with disabled():
+        expected = evaluate(other)
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        actual = evaluate(other, target)
+        if op == "rsub.Tensor":
+            target = actual
+        else:
+            check.assertIs(actual, target)
+        torch.cuda.synchronize()
+    kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    if x.numel():
+        check.assertTrue(
+            any("Elementwise" in n or "RuntimeStrided" in n for n in kernels)
+        )
+    else:
+        check.assertEqual(kernels, [])
+    check.assertEqual(target, expected, atol=0, rtol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = evaluate(other, target)
+    if op == "rsub.Tensor":
+        target = captured
+    with disabled():
+        scalar.fill_(2.0)
+        x.fill_(7.0)
+        expected = evaluate(value if host else scalar)
+    with profile(activities=[ProfilerActivity.CUDA]) as replay_prof:
+        graph.replay()
+        torch.cuda.synchronize()
+    if x.numel():
+        check.assertTrue(
+            any(
+                "Elementwise" in e.name or "RuntimeStrided" in e.name
+                for e in replay_prof.events()
+            )
+        )
+    check.assertEqual(target, expected, atol=0, rtol=0)
+    with disabled():
+        expected = evaluate(other)
+    actual = evaluate(other, target)
+    check.assertEqual(actual, expected, atol=0, rtol=0)
 
 
 def _check_cpu_power(
@@ -198,6 +344,84 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
+    @largeTensorTest("20GB")
+    @parametrize("strided", (False, True))
+    @parametrize("variant", ("functional", "inplace", "out"))
+    def test_large_chunks(self, device: str, strided: bool, variant: str) -> None:
+        import cutlass
+
+        from torch._native.ops.pointwise import ops
+        from torch._native.utils.tensor import can_use_32bit_indexing
+
+        with torch.backends.python_native.cutedsl.disabled():
+            if strided:
+                source = torch.empty_strided((3, 7), (2**30 + 32, 2), device=device)
+                source.copy_(torch.arange(21, device=device).reshape(3, 7))
+                indices = slice(None)
+            else:
+                source = torch.full((2**31 + 16,), 1.25, device=device)
+                indices = torch.tensor(
+                    [0, 2**31 - 1, 2**31, source.numel() - 1], device=device
+                )
+                source[indices] = torch.tensor([2.0, 3.0, 4.0, 5.0], device=device)
+            expected = -source[indices]
+            target = (
+                source
+                if variant == "inplace"
+                else torch.empty_like(source)
+                if variant == "out"
+                else None
+            )
+        self.assertFalse(can_use_32bit_indexing(source))
+        (actual,) = self._run_kernel(
+            ops.get_fn("_neg"),
+            cutlass.Float32,
+            [source],
+            (source.dtype,),
+            out=[target] if target is not None else None,
+            load="direct",
+        )
+        if target is not None:
+            self.assertIs(actual, target)
+        with torch.backends.python_native.cutedsl.disabled():
+            self.assertEqual(actual[indices], expected, atol=0, rtol=0)
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
+    @largeTensorTest("12GB")
+    @parametrize("transposed", (False, True))
+    def test_chunk_indices_preserve_logical_order(
+        self, device: str, transposed: bool
+    ) -> None:
+        import cutlass
+
+        from torch._native.ops.pointwise import ops
+        from torch._native.utils.tensor import can_use_32bit_indexing
+
+        with torch.backends.python_native.cutedsl.disabled():
+            output = torch.empty_strided((3, 7), (2**30 + 32, 2), device=device)
+            if transposed:
+                output = output.t()
+            expected = (
+                torch.arange(output.numel(), device=device).reshape(output.shape) * 0.25
+                + 1.5
+            )
+        self.assertFalse(can_use_32bit_indexing(output))
+        (actual,) = self._run_kernel(
+            ops.get_fn("_arange"),
+            cutlass.Float32,
+            [],
+            (output.dtype,),
+            consts=(cutlass.Float32(1.5), cutlass.Float32(0.25)),
+            out=[output],
+            with_index=True,
+            load="direct",
+        )
+        self.assertIs(actual, output)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
     @parametrize("dtype", (torch.float64, torch.complex128))
     def test_transpose_word_span_uses_wide_indices(
         self, device: str, dtype: torch.dtype
@@ -358,23 +582,41 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
-    def test_copy_cow_preserves_base(self, device: str) -> None:
+    @parametrize("destination", ("cow", "conj", "neg"))
+    def test_copy_preserves_backing_storage(
+        self, device: str, destination: str
+    ) -> None:
         from torch._native.ops.pointwise.overrides import _copy_cond, _copy_impl
+        from torch.profiler import profile, ProfilerActivity
 
-        src = torch.arange(120, device=device).to(torch.complex64)
-        src = src.reshape(2, 3, 4, 5).permute(1, 0, 3, 2)
-        base = torch.full(src.shape, 7, dtype=src.dtype, device=device)
-        out = base._lazy_clone()
-        self.assertTrue(torch._C._is_cow_tensor(out))
+        with torch.backends.python_native.cutedsl.disabled():
+            src = torch.arange(120, device=device).to(torch.complex64) * (1 + 2j)
+            src = src.reshape(2, 3, 4, 5).permute(1, 0, 3, 2)
+            if destination != "cow":
+                src = torch.randn(64, 64, dtype=torch.complex64, device=device).t()
+            base = torch.full(src.shape, 7, dtype=src.dtype, device=device)
+            expected_base = base.clone()
+            view = {
+                "cow": torch.Tensor._lazy_clone,
+                "conj": torch.Tensor.conj,
+                "neg": torch._neg_view,
+            }[destination]
+            out, expected = view(base), view(expected_base)
+            expected.copy_(src)
+        self.assertEqual(torch._C._is_cow_tensor(out), destination == "cow")
         self.assertEqual(
             _copy_cond(out, src),
             torch.cuda.get_device_capability(device)
             in _CFG.POINTWISE_OVERRIDE_CAPABILITIES,
         )
-        self.assertTrue(torch._C._is_cow_tensor(out))
-        _copy_impl(out, src)
-        self.assertEqual(out, src)
-        self.assertEqual(base, torch.full_like(base, 7))
+        self.assertEqual(torch._C._is_cow_tensor(out), destination == "cow")
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            self.assertIs(_copy_impl(out, src), out)
+            torch.cuda.synchronize()
+        self.assertEqual(out, expected, atol=0, rtol=0)
+        self.assertEqual(base, expected_base, atol=0, rtol=0)
+        if destination != "cow":
+            self.assertTrue(any("Elementwise" in e.name for e in prof.events()))
 
     @onlyCUDA
     @skipIfNoCuteDSL
@@ -412,15 +654,113 @@ class TestPointwiseKernel(TestCase):
 
     @onlyCUDA
     @skipIfNoCuteDSL
-    def test_arange_decline_preserves_cow_output(self, device: str) -> None:
-        from torch._native.ops.pointwise.overrides import _arange_out_cond
+    @parametrize("name", ("add", "arange", "linspace"))
+    @parametrize("size", (None, 0, 2))
+    def test_resize_matches_native(
+        self, device: str, name: str, size: int | None
+    ) -> None:
+        x = torch.arange(12, device=device).reshape(4, 3).t().float()
+        expected = torch.empty(size or 0, device=device)
+        actual = torch.empty_like(expected)
+        args = (x, x) if name == "add" else (0, 12) if name == "arange" else (0, 11, 12)
+        with (
+            torch.backends.python_native.cutedsl.disabled(),
+            warnings.catch_warnings(record=True) as native,
+        ):
+            warnings.simplefilter("always")
+            expected = getattr(torch, name)(
+                *args,
+                **(
+                    {"out": expected}
+                    if size is not None
+                    else {"device": device}
+                    if name != "add"
+                    else {}
+                ),
+            )
+        with warnings.catch_warnings(record=True) as emitted:
+            warnings.simplefilter("always")
+            actual = getattr(torch, name)(
+                *args,
+                **(
+                    {"out": actual}
+                    if size is not None
+                    else {"device": device}
+                    if name != "add"
+                    else {}
+                ),
+            )
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertEqual(actual.stride(), expected.stride())
+        actual_messages = [
+            str(w.message).split(" (Triggered internally at", 1)[0]
+            for w in emitted
+            if str(w.message).startswith(("An output", "The number of elements"))
+        ]
+        native_messages = [
+            str(w.message).split(" (Triggered internally at", 1)[0]
+            for w in native
+            if str(w.message).startswith(("An output", "The number of elements"))
+        ]
+        self.assertEqual(actual_messages, native_messages)
+        prefix = ("An output", "The number of elements")
+        self.assertEqual(
+            [w.filename for w in emitted if str(w.message).startswith(prefix)],
+            [w.filename for w in native if str(w.message).startswith(prefix)],
+        )
 
-        base = torch.full((4,), 7.0, device=device)
+    @onlyCUDA
+    @skipIfNoCuteDSL
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=False)
+    def test_bincount_graph_break_routes(self, device: str) -> None:
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            counts = torch.bincount(x + 1, minlength=10)
+            return counts + 1
+
+        x = torch.arange(16, device=device) % 8
+        with torch.backends.python_native.cutedsl.disabled():
+            expected = fn(x)
+            baseline = torch._dynamo.explain(fn)(x)
+        observed = torch._dynamo.explain(fn)(x)
+        self.assertEqual(observed.graph_break_count, baseline.graph_break_count)
+        self.assertEqual(observed.graph_break_count, 1)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), expected)
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
+    @parametrize("case", ("arange_zero_step", "linspace_fraction"))
+    def test_factory_admission_preserves_cow_output(
+        self, device: str, case: str
+    ) -> None:
+        from torch._native.ops.pointwise.overrides import (
+            _arange_out_cond,
+            _linspace_out_cond,
+        )
+
+        base = torch.full((4,), 7, dtype=torch.int32, device=device)
         out = base._lazy_clone()
         self.assertTrue(torch._C._is_cow_tensor(out))
-        self.assertFalse(_arange_out_cond(0, 4, 0, out=out))
+        value = 2147483647.5
+        supported = (
+            torch.cuda.get_device_capability(device)
+            in _CFG.POINTWISE_OVERRIDE_CAPABILITIES
+        )
+        admitted = (
+            _arange_out_cond(0, 4, 0, out=out)
+            if case == "arange_zero_step"
+            else _linspace_out_cond(value, value, 4, out=out)
+        )
+        self.assertEqual(admitted, case == "linspace_fraction" and supported)
         self.assertTrue(torch._C._is_cow_tensor(out))
         self.assertEqual(out, base)
+        if case == "linspace_fraction":
+            with torch.backends.python_native.cutedsl.disabled():
+                expected = torch.linspace(
+                    value, value, 4, device=device, dtype=out.dtype
+                )
+            self.assertIs(torch.linspace(value, value, 4, out=out), out)
+            self.assertEqual(out, expected)
+            self.assertEqual(base, torch.full_like(base, 7))
 
     @onlyCUDA
     @skipIfNoCuteDSL
@@ -1465,6 +1805,23 @@ class TestPointwiseKernel(TestCase):
                 (target.dtype,),
                 out=[target],
             )
+
+    @onlyCUDA
+    @skipIfNoCuteDSL
+    @dtypes(torch.bfloat16, torch.float32)
+    @parametrize("op", ("add.Tensor", "div.Tensor"))
+    @parametrize("kind,case", SCALAR_CAPTURE_CASES)
+    def test_scalar_capture_snapshot(
+        self, device: str, dtype: torch.dtype, op: str, kind: str, case: str
+    ) -> None:
+        from torch import _native
+
+        enabled = _native.aot_enabled()
+        _native.set_aot_enabled(False)
+        try:
+            _check_scalar_capture(device, dtype, op, kind, case)
+        finally:
+            _native.set_aot_enabled(enabled)
 
     @onlyCUDA
     @skipIfNoCuteDSL

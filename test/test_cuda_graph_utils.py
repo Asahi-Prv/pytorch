@@ -223,6 +223,7 @@ class TestMarkKernels(TestCase):
             )
             self.assertEqual(annotations[tools_id], [{"name": "reduction"}])
 
+    @torch.backends.python_native.cutedsl.disabled()
     def test_graph_rewrite_small_memsets_keeps_annotations(self):
         """``rewrite_small_memsets`` replaces small memset nodes with fill kernels; a
         ``mark_kernels`` annotation recorded on the memset follows the replacement node."""
@@ -260,6 +261,7 @@ class TestMarkKernels(TestCase):
             self.assertIn(tools_id, annotations)
             self.assertEqual(annotations[tools_id], [{"name": "zero"}])
 
+    @torch.backends.python_native.cutedsl.disabled()
     def test_graph_rewrite_d2d_memcpys_keeps_annotations(self):
         """``rewrite_d2d_memcpys`` transfers ``mark_kernels`` annotations to the
         replacement kernel node and clears the old node from ``sourceless_nodes``."""
