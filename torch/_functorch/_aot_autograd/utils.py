@@ -20,6 +20,10 @@ import torch.utils._pytree as pytree
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
 from torch._logging import getArtifactLogger
+from torch._prims_common import (
+    compute_required_storage_length,
+    is_non_overlapping_and_dense_or_false,
+)
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental._backward_state import BackwardState
@@ -924,6 +928,54 @@ def get_device_rng_state(device: torch.device) -> torch.Tensor:
 
 def top_saved_tensors_hooks() -> Any:
     return torch._C._autograd._top_saved_tensors_default_hooks(True)
+
+
+def saved_tensors_hooks_input_keys(pack_hook: torch.fx.GraphModule) -> frozenset[str]:
+    """The keys of `torch._dynamo.mark_saved_tensors_hooks_input` marks whose
+    inputs this pack hook claims."""
+    keys = pack_hook.meta.get("saved_tensors_hooks_input_keys", ())
+    if not isinstance(keys, (tuple, list, set, frozenset)) or not all(
+        isinstance(k, str) for k in keys
+    ):
+        # Imported here: `import torch` loads this module.
+        from torch._dynamo.exc import UserError, UserErrorType
+
+        msg = (
+            'meta["saved_tensors_hooks_input_keys"] must be a tuple, list, set or '
+            f"frozenset of strings, got {keys!r}"
+        )
+        # Without fullgraph=True, Dynamo runs the frame eagerly on a UserError.
+        torch._logging.warning_once(log, "saved tensors hooks: %s", msg)
+        raise UserError(UserErrorType.INVALID_INPUT, msg)
+    return frozenset(keys)
+
+
+def storage_span(t: torch.Tensor) -> Any:
+    """The bytes from the start of `t`'s first element to the end of its last."""
+    return compute_required_storage_length(t.size(), t.stride(), 0) * t.element_size()
+
+
+def owns_storage(t: torch.Tensor) -> bool:
+    """Whether `t` is a strided tensor that densely fills its storage from its
+    beginning to its end."""
+    # Imported here: `import torch` loads this module, and symbolic_shapes
+    # imports sympy.
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    # Plain tensors only: a subclass can change what these methods return, or
+    # return different answers when Dynamo traces and when guards run.
+    if type(t) not in (torch.Tensor, torch.nn.Parameter) and not is_fake_tensor(t):
+        return False
+    with torch._C.DisableTorchFunction():
+        if (
+            t.layout != torch.strided
+            or not torch._C._has_storage(t)
+            or not is_non_overlapping_and_dense_or_false(t)
+        ):
+            return False
+        return statically_known_true(t.storage_offset() == 0) and statically_known_true(
+            t.untyped_storage().nbytes() == storage_span(t)
+        )
 
 
 def saved_tensors_hooks_are_inlineable(hooks: Any) -> bool:

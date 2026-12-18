@@ -1495,6 +1495,75 @@ def mark_static_address(t: Any, guard: bool = False) -> None:
         t._dynamo_static_input_type = "unguarded"  # type: ignore[attr-defined]
 
 
+@forbid_in_graph
+def mark_saved_tensors_hooks_input(t: Any, key: str) -> None:
+    """
+    Marks an input tensor of a compiled graph for the inlined saved tensors
+    hooks that claim ``key``: hooks whose pack GraphModule lists ``key`` in
+    ``meta["saved_tensors_hooks_input_keys"]`` (a tuple, list, set or
+    frozenset of strings) are handed this input when backward saves it, or a
+    view of it when backward saves that instead, in every
+    ``torch._functorch.config.saved_tensors_hooks_filtering_mode``, if both
+    densely fill the input's storage from its beginning to its end, and the
+    flag ``node.meta["saved_tensors_hooks_input"]`` is set on the saved node,
+    which a hook reads through the saved tensor hook context. Other hooks see
+    it as before. Only the input itself and views of it computed in the graph
+    from it count, not tensors that merely share its storage. The mark is
+    ignored for an input that the compiled forward writes to, in the graph or
+    after it; for every input if the compiled backward writes any, if either
+    graph changes a tensor's metadata in place (such as with ``as_strided_``
+    or ``y.data = x``), if an input's metadata changes after the forward (such
+    as with ``transpose_``) or if a write's target is unknown; and for an
+    input that an autograd.Function traced by Dynamo stashes on its ctx,
+    itself or as a view. A tensor that a custom op's setup_context stashes on
+    its ctx, or that is mutated outside the compiled graphs, is not detected:
+    like any hooked tensor, backward sees it as packed.
+    While the inlined hooks claim keys, a graph compiled for a marked tensor is
+    reused only for tensors with the same mark that, for a claimed key, also
+    agree on whether they densely fill their storage, and one compiled for an
+    unmarked tensor is not reused for a marked one.
+
+    The claimed keys are part of the hook pair, like its graphs: set them
+    before installing the hooks and do not change them afterwards, since
+    compiled graphs are reused for the same hook objects.
+
+    The unpack hook must return a tensor with the same dtype, device,
+    conjugate and negative bits, size, strides, storage offset and storage
+    size, so that backward reads it as it would the saved tensor. A saved
+    tensor whose traced unpack hook changes that metadata is not handed to the
+    hooks as marked, with a warning. As for any hooked tensor, backward sees
+    the input as packed during forward, without a version check, and the hooks
+    may be traced more than once. The hooks run as a traced graph, not as
+    Python: side effects such as I/O must be done by custom ops.
+
+    Malformed claimed keys raise a ``UserError``, which, as for other Dynamo
+    user errors, surfaces only with ``fullgraph=True``; otherwise Dynamo logs
+    a warning once and runs that code eagerly from then on, until
+    ``torch._dynamo.reset()``.
+
+    A tensor carries one key: marking it again with the same key does nothing,
+    and with another key raises.
+
+    Only inputs that reach AOTAutograd as plain user inputs are covered, not
+    separately lifted parameters and buffers, tensor subclass inputs,
+    synthetic bases, export or compiled autograd.
+    """
+    if not isinstance(t, torch.Tensor):
+        raise TypeError(
+            f"mark_saved_tensors_hooks_input expects a tensor but received {type(t)}"
+        )
+    if not isinstance(key, str):
+        raise TypeError(f"key must be a string, got {type(key)}")
+    if not key:
+        raise ValueError("key must be a non-empty string")
+    existing = getattr(t, "_dynamo_saved_tensors_hooks_input", None)
+    if existing is not None and existing != key:
+        raise ValueError(
+            f"tensor is already marked with key {existing!r}, cannot mark it with {key!r}"
+        )
+    t._dynamo_saved_tensors_hooks_input = key  # type: ignore[attr-defined]
+
+
 def _patch_einops_symint_compat(einops_mod: Any) -> None:
     """Backport the SymInt lru_cache fix from einops 0.7.0 into einops <= 0.6.1."""
     for name in ("_reconstruct_from_shape", "_prepare_transformation_recipe"):
