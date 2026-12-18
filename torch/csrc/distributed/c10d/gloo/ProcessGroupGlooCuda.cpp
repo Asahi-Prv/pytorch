@@ -95,7 +95,7 @@ class AsyncAllreduceCUDAHostWork : public AsyncAllreduceWork {
     c10::OptionalStreamGuard guard;
     for (const auto i : c10::irange(inputs.size())) {
       guard.reset_stream(streams[i]);
-      tmp.push_back(pinnedLike(inputs[i]).copy_(inputs[i], true));
+      tmp.push_back(pinnedContiguousLike(inputs[i]).copy_(inputs[i], true));
     }
   }
 
