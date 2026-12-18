@@ -382,6 +382,31 @@ class TestUnbackedSymints(InductorTestCase):
 
     @skipGPUIf(not HAS_GPU, "requires gpu and triton")
     @dynamo_config.patch({"capture_scalar_outputs": True})
+    @parametrize("op", ("index_copy", "sort", "cummax"))
+    def test_unbacked_symint_in_kernel_args(self, device, op):
+        # u0 is only used inside the kernel (the scatter index or a non-returned
+        # Sort/Scan value function). If the scheduler misses that use, it
+        # eliminates the DynamicScalar that defines u0.
+        def fn(x, t):
+            u0 = t.item()
+            if op == "index_copy":
+                slots = (torch.arange(2, device=device) + 3) % u0
+                return x.clone().index_copy_(1, slots, torch.ones(4, 2, device=device))
+            if op == "sort":
+                return torch.sort(x + u0).indices
+            return torch.cummax(x + u0, dim=-1).indices
+
+        example_inputs = (
+            torch.randn(4, 16, device=device),
+            torch.tensor(5, device=device),
+        )
+
+        actual = torch.compile(fn, fullgraph=True)(*example_inputs)
+        expected = fn(*example_inputs)
+        torch.testing.assert_close(actual, expected)
+
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_unbacked_repeat(self, device):
         def fn(x, a, b):
             u0, u1 = a.item(), b.item()

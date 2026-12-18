@@ -7937,6 +7937,32 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
 
         @torch._inductor.config.patch("graph_partition", True)
+        @parametrize("op", ("sort", "cummax", "bucketize"))
+        def test_graph_partition_symint_in_kernel_args(self, device, op):
+            # k is only used inside the kernel: by a value function of a
+            # multi-output Sort/Scan other than the one for the returned
+            # output, or as a tuple arg of ops.bucketize. The cudagraph
+            # partition launching the kernel must still receive it as an input.
+            boundaries = torch.sort(torch.randn(32, device=device)).values
+
+            def fn(x, k):
+                if op == "sort":
+                    return torch.sort(x + k).indices
+                if op == "cummax":
+                    return torch.cummax(x + k, dim=-1).indices
+                return torch.bucketize(x, boundaries[:k])
+
+            opt_fn = torch.compile(fn)
+            x = torch.randn(4, 16, device=device)
+            # The second k recompiles with k as a dynamic int input.
+            for k in (4, 6, 5):
+                expect = fn(x, k)
+                for _ in range(3):
+                    actual = opt_fn(x, k)
+                self.assertEqual(expect, actual)
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+
+        @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_unbacked_symint(self, device):
             def f(x, y):
                 x1 = x + 1
