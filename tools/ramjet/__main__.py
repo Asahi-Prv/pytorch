@@ -1,5 +1,5 @@
 """Build this worktree on Modal and run a command on a runner you size, or run the
-tests under a path on as many containers of that size as Modal gives you:
+tests under a path on containers sized for the run:
 
     python -m tools.ramjet [OPTIONS] run COMMAND [ARGS...]
     python -m tools.ramjet [OPTIONS] test [--list] PATH... [-- PYTEST_ARGS...]
@@ -24,7 +24,9 @@ from tools.ramjet.logger import LEVEL_NAMES, log, setup_logger
 
 PROG = "python -m tools.ramjet"
 RUN_USAGE = f"{PROG} [OPTIONS] run COMMAND [ARGS...]"
-TEST_USAGE = f"{PROG} [OPTIONS] test [--list] PATH... [-- PYTEST_ARGS...]"
+TEST_USAGE = (
+    f"{PROG} [OPTIONS] test [--list] [--max-containers N] PATH... [-- PYTEST_ARGS...]"
+)
 
 
 def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
@@ -103,7 +105,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
         usage=TEST_USAGE,
         help="run the tests under each PATH that run_test.py runs",
         description="Collect each test file under the PATHs in a container sized by "
-        "--gpu, --cpu and --memory. Cut the tests into single-process shards by CI's "
+        "--gpu, --cpu and --memory. Cut the tests into single-process shards by Modal's "
         "times, and run them through run_test.py across containers, with as many "
         "concurrent shards per container as its cores, its memory and its GPU's "
         "memory fit. The run's result is one JSON document on stdout, with each test "
@@ -124,8 +126,9 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     test_parser.add_argument(
         "--max-containers",
         type=int,
-        default=None,
-        help="maximum total concurrent containers across pools (default: unbounded)",
+        metavar="N",
+        help="override automatic sizing with a total container limit across pools "
+        "(0 for unbounded)",
     )
     test_parser.add_argument(
         "--no-periodic",

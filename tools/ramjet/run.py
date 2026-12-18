@@ -44,26 +44,25 @@ class GPU(NamedTuple):
     max_count: int  # per sandbox
     rate_name: str  # in Modal's rate card
     memory_gib: int  # usable VRAM per GPU, for sizing concurrent test slots
-    device_name: str  # as ClickHouse's ci.environments names it
 
 
 # Modal's GPUs, by the names Modal takes (https://modal.com/docs/guide/gpu). Its
 # guide gives no limit for RTX-PRO-6000, which gets the 8 most others have
 GPUS = {
-    "T4": GPU((7, 5), 8, "t4", 15, "Tesla T4"),
-    "L4": GPU((8, 9), 8, "l4", 23, "NVIDIA L4"),
-    "A10": GPU((8, 6), 4, "a10g", 23, "NVIDIA A10G"),
-    "L40S": GPU((8, 9), 8, "l40s", 47, "NVIDIA L40S"),
-    "A100": GPU((8, 0), 8, "a100_40gb", 40, "NVIDIA A100-SXM4-40GB"),
-    "A100-40GB": GPU((8, 0), 8, "a100_40gb", 40, "NVIDIA A100-SXM4-40GB"),
-    "A100-80GB": GPU((8, 0), 8, "a100_80gb", 80, "NVIDIA A100-SXM4-80GB"),
-    "RTX-PRO-6000": GPU((12, 0), 8, "rtx6000", 96, "NVIDIA RTX PRO 6000"),
-    "H100": GPU((9, 0), 8, "h100", 80, "NVIDIA H100 80GB HBM3"),
-    "H100!": GPU((9, 0), 8, "h100", 80, "NVIDIA H100 80GB HBM3"),  # never H200
-    "H200": GPU((9, 0), 8, "h200", 141, "NVIDIA H200"),
-    "B200": GPU((10, 0), 8, "b200", 192, "NVIDIA B200"),
-    "B200+": GPU((10, 0), 8, "b200", 192, "NVIDIA B200"),  # B200 or B300
-    "B300": GPU((10, 3), 8, "b300", 288, "NVIDIA B300"),
+    "T4": GPU((7, 5), 8, "t4", 15),
+    "L4": GPU((8, 9), 8, "l4", 23),
+    "A10": GPU((8, 6), 4, "a10g", 23),
+    "L40S": GPU((8, 9), 8, "l40s", 47),
+    "A100": GPU((8, 0), 8, "a100_40gb", 40),
+    "A100-40GB": GPU((8, 0), 8, "a100_40gb", 40),
+    "A100-80GB": GPU((8, 0), 8, "a100_80gb", 80),
+    "RTX-PRO-6000": GPU((12, 0), 8, "rtx6000", 96),
+    "H100": GPU((9, 0), 8, "h100", 80),
+    "H100!": GPU((9, 0), 8, "h100", 80),  # never H200
+    "H200": GPU((9, 0), 8, "h200", 141),
+    "B200": GPU((10, 0), 8, "b200", 192),
+    "B200+": GPU((10, 0), 8, "b200", 192),  # B200 or B300
+    "B300": GPU((10, 3), 8, "b300", 288),
 }
 # --gpu's choices: a GPU, with :N for N of them, as Modal takes them
 GPU_CHOICES = [

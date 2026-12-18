@@ -265,6 +265,7 @@ class Running:
     shards: Sequence[Planned]  # a shard's number is its place here, from 1
     max_containers: int = 0  # container cap (0 means unbounded)
     procs: int = 1  # concurrent shards per container
+    released: int | None = None  # unsent shards count towards tests, not capacity
     back: list[Ran | Exception] = field(default_factory=list)  # as they come
     # Active/last Flight per shard (so one container can run multiple shards at once)
     started: dict[int, Flight] = field(default_factory=dict)
@@ -277,6 +278,10 @@ class Running:
     shares: list[dict[str, int]] = field(init=False)
 
     def __post_init__(self) -> None:
+        self.resize()
+
+    def resize(self) -> None:
+        """Refresh the layout after replacing unsent shards, before dispatch."""
         self.shares = [
             {name: len(ids) for name, ids in shard.tests.items()}
             for shard in self.shards
@@ -335,7 +340,10 @@ class Running:
         failed in the shards that are back."""
         meter, far, since = self.meter, self.tests(), self.began
         returned = self.returned()
-        pools = [s.pool for n, s in enumerate(self.shards, 1) if n not in returned]
+        sent = (
+            self.shards[: self.released] if self.released is not None else self.shards
+        )
+        pools = [s.pool for n, s in enumerate(sent, 1) if n not in returned]
         # A shard that Modal lost doesn't say which it was: a solo one, if any is out
         lost = sum(isinstance(item, Exception) for item in self.back)
         left = max(len(pools) - lost, 0)

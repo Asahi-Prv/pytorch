@@ -25,7 +25,9 @@ from unittest import mock
 
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     IS_SANDCASTLE,
+    parametrize,
     run_tests,
     skipIfTorchDynamo,
     skipIfWindows,
@@ -43,7 +45,7 @@ from tools.ramjet import collect, common, inputs, lineage, logger, sync, times
 HAS_MODAL = importlib.util.find_spec("modal") is not None
 if HAS_MODAL:
     import tools.ramjet.__main__ as cli
-    from tools.ramjet import build, progress, run, test, worker
+    from tools.ramjet import build, progress, run, test, timing_store, worker
 
 sys.path.remove(str(REPO_ROOT))
 
@@ -90,17 +92,6 @@ second = "test/test_file.py::TestFile::test_second"
 print(f"{second}[{' '.join(launched)}]")
 with open(marked, "w") as file:
     file.write(f"{second}[{' '.join(launched)}]\\n{second}[two]")
-"""
-# Stands in for the ci-metrics wrapper: in a directory outside the repository, it
-# keeps each query it is sent, and it answers all of them with the same rows. The
-# queries come at once and the shell's printf writes a line at a time, so each is
-# added to the others in one write
-WRAPPER = """\
-#!/bin/sh
-for query; do :; done
-printf '%s\\n' "$query" > {0}/query.$$
-cat {0}/query.$$ >> {0}/queries
-cat {0}/rows.json
 """
 # Stands in for a test file: its test's name is how it runs, which is the same in a
 # process of its own and in a fork of collect.py's, where common_utils is imported
@@ -314,7 +305,9 @@ def run_line(nodeid: str, outcome: str, said: str = "", at: int = 0) -> str:
     case += bracket + parameters
     test = {"file": file, "suite": classes[-1] if classes else "", "case_name": case}
     told = {"outcome": outcome, "outcome_summary": said, "started_at": at}
-    return json.dumps({"type": "run", **test, **told, "rerun_number": 0})
+    return json.dumps(
+        {"type": "run", **test, **told, "ended_at": at + 15, "rerun_number": 0}
+    )
 
 
 def plain(text: str) -> str:
@@ -417,6 +410,15 @@ class LocalRunner:
         return subprocess.Popen(args, cwd=cwd, stdout=pipe, stderr=pipe, text=text)
 
 
+def measurements(seconds: dict[str, float]) -> Any:
+    """Supply Modal seconds to planner tests that do not have real test files."""
+    values = {times.digest(nid): duration for nid, duration in seconds.items()}
+    history = mock.Mock(spec=times.History)
+    history.seconds.side_effect = lambda group, key: values.get(key)
+    history.previous_seconds.return_value = None
+    return test.RunTimes("test", {}, history=history)
+
+
 class LocalModal:
     """Stands in for Modal under test.run_tests: a container is a directory of this
     machine, where this process collects for real, and each test of a shard passes."""
@@ -441,10 +443,17 @@ class LocalModal:
         for method in (workers.collect, workers.run):
             method.get_current_stats.return_value.num_total_runners = 1
         allows = {"alone": [], "runs": runs, "subproc": [], "distributed": {}}
-        fetch = mock.patch.object(times, "fetch", wraps=times.fetch)
+        self.history = times.History()
+        fetch = mock.patch.object(
+            timing_store, "fetch", return_value=(self.history, times.History())
+        )
         self.fetch = fetch.start()
+        save = mock.patch.object(timing_store, "save")
+        self.save = save.start()
+        case.addCleanup(save.stop)
         patchers = [
             fetch,
+            mock.patch.object(timing_store, "maintain"),
             mock.patch.object(test, "modal", self.modal),
             mock.patch.object(worker.modal, "Queue"),
             mock.patch.object(worker, "ROOT", str(self.container)),
@@ -554,12 +563,6 @@ class TestRepo(TestCase):
     def write(self, path: str, text: str) -> None:
         (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
         (self.repo / path).write_text(text)
-
-    def answer(self, rows: list[list[Any]]) -> None:
-        """Have CI's times be these rows: a test, its seconds here and anywhere."""
-        self.write(times.WRAPPER, WRAPPER.format(self.tmp))
-        (self.repo / times.WRAPPER).chmod(0o755)
-        (self.tmp / "rows.json").write_text(json.dumps({"rows": rows}))
 
     def edit(self) -> None:
         self.write("edited.py", "edited\n")
@@ -787,56 +790,6 @@ class TestRepo(TestCase):
         run.sync_files(LocalRunner(runner), self.base, commit, self.tmp)
         self.assertEqual(files(runner), files(self.repo))
 
-    def test_times(self) -> None:
-        files = {"test/test_a.py": 3, "test/it's.py": 2}
-        warning = (
-            "unable to fetch CI test times from Grafana "
-            "(check gh auth / HUD access); falling back to default estimates, "
-            "so runs may be slower"
-        )
-
-        def unanswered() -> list[tuple[str, str]]:
-            """What is logged when CI gives no times."""
-            with self.assertLogs("ramjet", "DEBUG") as logs:
-                self.assertEqual(times.fetch(files, "NVIDIA L4", 1), {})
-            return [(record.levelname, record.getMessage()) for record in logs.records]
-
-        self.assertEqual(unanswered()[0], ("WARNING", warning))  # no wrapper to run
-        failing = "#!/bin/sh\necho gh: not logged in >&2\necho gcx.error\nexit 1\n"
-        self.write(times.WRAPPER, failing)
-        (self.repo / times.WRAPPER).chmod(0o755)
-        why = "Grafana query error:\ngh: not logged in\ngcx.error"
-        self.assertEqual(unanswered(), [("WARNING", warning), ("DEBUG", why)])
-        one, two = "test/test_a.py::A::test_one", "test/test_a.py::test_two"
-        self.answer([[one, 1.5, 2.0], [two, None, 0.25]])
-        fetched = times.fetch(files, "NVIDIA L4", 1)
-        self.assertEqual(fetched, {one: (1.5, 2.0), two: (None, 0.25)})
-        query = (self.tmp / "queries").read_text()
-        self.assertIn("e.device_name = 'NVIDIA L4' AND e.device_count = 1", query)
-        self.assertIn("t.file IN ('test/test_a.py', 'test/it\\'s.py')", query)
-        self.assertIn("PYTORCH_TEST_WITH_PERIODIC", query)
-        with mock.patch.object(times, "BATCH", 4):  # a query for each file, then
-            times.fetch(files, "", 0)
-        queries = (self.tmp / "queries").read_text().split("SELECT")[2:]
-        self.assertEqual(len(queries), 2)
-        self.assertIn("e.device_name = '' AND e.device_count = 0", queries[0])
-        (self.tmp / "rows.json").write_text('{"rows": null}')  # CI ran none of them
-        with self.assertNoLogs("ramjet", "WARNING"):
-            self.assertEqual(times.fetch(files, "NVIDIA L4", 1), {})
-        (self.tmp / "rows.json").write_text('{"rows": [')  # an answer cut short
-        (level, said), (_, why) = unanswered()
-        self.assertEqual((level, said), ("WARNING", warning))
-        self.assertIn("Grafana query error:\n", why)
-        # With the slow tests, the times are those of CI's jobs that run them, by
-        # the attempts alone
-        (self.tmp / "queries").write_text("")
-        self.answer([[one, 45.0, 45.0]])
-        fetched = times.fetch(files, "NVIDIA L4", 1, slow=True)
-        self.assertEqual(fetched, {one: (45.0, 45.0)})
-        query = (self.tmp / "queries").read_text()
-        parts = "PYTORCH_TEST_WITH_SLOW", "PYTORCH_TEST_SKIP_FAST", "sumIf(h.attempts,"
-        self.assertEqual([part for part in parts if part not in query], [])
-
     @unittest.skipUnless(HAS_MODAL, "needs modal")
     def test_run_tests(self) -> None:
         self.edit()
@@ -846,12 +799,12 @@ class TestRepo(TestCase):
         launched += " --pytest-single-test test_file.py::TestFile::test_second"
         second = "test/test_file.py::TestFile::test_second"
         nodeid = f"{second}[{launched} -k second -v --verbosity=-1 no PYTHONPATH]"
-        self.answer([[nodeid, 2.0, 3.0]])
         modal_sets = {"PYTHONPATH": "/pkg/:/root/", "MODAL_TASK_ID": "ta-1"}
         patcher = mock.patch.dict(os.environ, modal_sets)
         patcher.start()
         self.addCleanup(patcher.stop)
         local = LocalModal(self, ["test_file", "test_broken"], cores=2, built="1.25")
+        local.fetch.return_value = measurements({nodeid: 5.0}).history, times.History()
         classes = local.modal.App.return_value.cls
         names = {
             "test_file": [second],
@@ -865,7 +818,7 @@ class TestRepo(TestCase):
         self.assertEqual([named for named, *_ in local.collected], [list(names)])
         self.assertEqual(files(local.container), files(self.repo))
         # The containers of a GPU test only its tests for CUDA, unless told otherwise.
-        # Without --max-containers, there are as many as Modal starts
+        # Automatic sizing starts collection without a cap
         device = {"PYTORCH_TESTING_DEVICE_ONLY_FOR": test.DEFAULT_GPU_DEVICE_ONLY_FOR}
         options = {
             "image": local.image,
@@ -880,11 +833,10 @@ class TestRepo(TestCase):
         self.assertEqual(classes.call_args_list[0].kwargs, options)
         classes.return_value.assert_any_call(worker.SoloWorker)
         # The list's document: the shards, with about how long the longest takes and
-        # what they cost, at $3.60 an hour. CI took 2 s for the test on an L4, which
-        # is the machine it was asked about
-        seconds = round(test.START_SECONDS + 2 * test.SLOWDOWN)
+        # what they cost, at $3.60 an hour, using five observed Modal seconds.
+        seconds = round(test.START_SECONDS + 5)
         shard = {"seconds": seconds, "pool": "solo", "tests": [nodeid]}
-        estimate = {"seconds": seconds, "cost_usd": 0.03}
+        estimate = {"seconds": seconds, "cost_usd": 0.03, "containers": 1}
         uncollected = {"not_collected": ["test/test_broken.py"]}
         expected = {"exit_code": 1, "tests": 1, "estimate": estimate, "shards": [shard]}
         expected |= {**uncollected, "modal": APP}
@@ -893,9 +845,8 @@ class TestRepo(TestCase):
         self.assertIn("collecting 3 files on L4", messages)
         plan = [m for m in messages if "up to 1 container" in m and "~$0.03" in m]
         self.assertEqual(len(plan), 1)
-        query = (self.tmp / "queries").read_text()
-        self.assertIn("e.device_name = 'NVIDIA L4' AND e.device_count = 1", query)
-        self.assertIn("'test/test_file.py'", query)
+        local.fetch.assert_called_once_with("l4x1-c2-m8192-p1-t4")
+        local.save.assert_not_called()
         # Without --list the shard runs, without the default of ramjet's that a test
         # named by its id does without. The file that couldn't be collected still
         # fails the run
@@ -903,6 +854,13 @@ class TestRepo(TestCase):
         told = {"args": args, "threads": test.THREADS}
         told["unset_env"] = ["PYTORCH_TESTING_DEVICE_ONLY_FOR"]
         self.assertEqual(local.ran, [({"test_file": [nodeid]}, told)])
+        local.save.assert_called_once()
+        profile, payload = local.save.call_args.args
+        record = times.decode(payload, profile)
+        self.assertIsNotNone(record)
+        (group,) = record["groups"]
+        self.assertEqual(group["times_ms"], {times.digest(nodeid): 15})
+        self.assertEqual(group["pool"], "solo")
         (kept,) = local.work.glob("test-*")
         states = dict.fromkeys((*test.FINE, *test.FAILED, "not_run"), 0)
         tests = {"outcomes": {**states, "passed": 1}, "failures": [], "flaky": []}
@@ -932,7 +890,8 @@ class TestRepo(TestCase):
         self.assertEqual(messages, [*logged, "found 0 tests in 1 file"])
         classes.assert_any_call(**{**options, "env": passed})
         empty = {"exit_code": 0, "tests": 0}
-        planned = {"estimate": {"seconds": 0, "cost_usd": 0.0}, "shards": []}
+        estimate = {"seconds": 0, "cost_usd": 0.0, "containers": 0}
+        planned = {"estimate": estimate, "shards": []}
         places = {"not_collected": [], "modal": APP}
         self.assertEqual((code, document), (0, {**empty, **planned, **places}))
         # ... and a run still writes its document, without a directory of logs
@@ -956,6 +915,95 @@ class TestRepo(TestCase):
                 local.run_tests(names, args)
 
     @unittest.skipUnless(HAS_MODAL, "needs modal")
+    def test_timing_sources(self) -> None:
+        self.write("test/test_shared.py", "before\n")
+        commit = sync.snapshot_tree()
+        self.write("test/test_shared.py", "after\n")
+        self.assertEqual(
+            test._sources(commit, ["missing", "test_shared"]),
+            {"test_shared": times.digest("before\n")},
+        )
+
+    @unittest.skipUnless(HAS_MODAL, "needs modal")
+    def test_shared_timings(self) -> None:
+        file = "test/test_shared.py"
+        ids = [f"{file}::test_case[{i}]" for i in range(8)]
+        self.write(file, "".join(f"print('{nid}')\n" for nid in ids))
+        local = LocalModal(self, ["test_shared"], cores=4, built="0.00")
+        names = {"test_shared": [file]}
+        code, result, _ = local.run_tests(names)
+        self.assertEqual((code, result["outcomes"]["passed"]), (0, len(ids)))
+        profile, payload = local.save.call_args.args
+        self.assertEqual(profile, "l4x1-c4-m16384-p3-t4")
+        record = times.decode(payload, profile)
+        self.assertIsNotNone(record)
+        local.history.merge(record)
+        self.assertEqual(sum(map(len, local.history.samples.values())), len(ids))
+        _, listing, log = local.run_tests(names, listing=True, debug=True)
+        self.assertIn("8 exact", "\n".join(log))
+        self.assertEqual(listing["tests"], len(ids))
+        local.save.assert_called_once()
+        local.fetch.side_effect = OSError("unreadable volume")
+        local.save.side_effect = OSError("unwritable volume")
+        code, result, log = local.run_tests(names, debug=True)
+        self.assertEqual((code, result["outcomes"]["passed"]), (0, len(ids)))
+        self.assertIn("8 cold", "\n".join(log))
+        self.assertIn("unwritable volume", "\n".join(log))
+
+    @unittest.skipUnless(HAS_MODAL, "needs modal")
+    def test_sampling_with_history_and_overrides(self) -> None:
+        file = "test/test_new.py"
+        ids = [f"{file}::T::test_case[{i}]" for i in range(3000)]
+        self.write(file, "pass\n")
+        found = test.Found(kept={"test_new": ids})
+        names = {"test_new": [file]}
+        local = LocalModal(self, list(names), cores=4, built="0.00")
+        with mock.patch.object(test, "gather", return_value=found):
+            local.run_tests(names, listing=True)
+            self.assertFalse(local.ran)
+            for cap in (0, 1):
+                local.run_tests(names, max_containers=cap)
+                self.assertFalse(any(told.get("sample") for _, told in local.ran))
+            code, summary, logs = local.run_tests(names)
+            self.assertEqual((code, summary["tests"]), (0, len(ids)))
+            self.assertTrue(any(told.get("sample") for _, told in local.ran))
+            self.assertNotIn("before sizing the remaining work", "\n".join(logs))
+            self.assertNotIn("after sampling, sending", "\n".join(logs))
+            sent = [nid for tests, _ in local.ran for nid in tests["test_new"]]
+            self.assertCountEqual(sent, ids)
+            profile, payload = local.save.call_args.args
+            local.history.merge(times.decode(payload, profile))
+            self.assertEqual(sum(map(len, local.history.samples.values())), len(ids))
+            local.run_tests(names)
+            self.assertFalse(any(told.get("sample") for _, told in local.ran))
+
+    @unittest.skipUnless(HAS_MODAL, "needs modal")
+    def test_run_tests_auto(self) -> None:
+        batch = [f"test/a.py::TestA::test_{i}" for i in range(80)]
+        tail = "test/b.py::TestB::test_slow"
+        found = test.Found(kept={"a": batch, "b": [tail]})
+        names = {name: [f"test/{name}.py"] for name in found.kept}
+        local = LocalModal(self, list(names), cores=4, built="0.00")
+        metrics = measurements({**dict.fromkeys(batch, 10), tail: 155})
+        local.fetch.return_value = metrics.history, times.History()
+        with mock.patch.object(test, "gather", return_value=found):
+            _, free, _ = local.run_tests(names, listing=True, max_containers=0)
+            _, auto, _ = local.run_tests(names, listing=True)
+            code, result, _ = local.run_tests(names)
+        self.assertEqual(free["estimate"]["containers"], 3)
+        self.assertEqual(auto["estimate"]["containers"], 2)
+        self.assertEqual((code, result["outcomes"]["passed"]), (0, 81))
+        self.assertCountEqual(
+            [shard["tests"] for shard in auto["shards"]],
+            [ids for tests, _ in local.ran for ids in tests.values()],
+        )
+        self.assertEqual(local.fetch.call_count, 3)  # One timing query per run
+        workers = local.modal.App.return_value.cls.return_value.return_value
+        workers.return_value.run.autoscaler.update.assert_called_once_with(
+            max_containers=2
+        )
+
+    @unittest.skipUnless(HAS_MODAL, "needs modal")
     def test_run_tests_named(self) -> None:
         for name in ("direct", "direct_b"):  # no test of these is collected
             self.write(f"test/test_{name}.py", "raise ImportError('not collected')\n")
@@ -964,7 +1012,6 @@ class TestRepo(TestCase):
         direct_a = "test/test_direct.py::TestD::test_one"
         direct_b = "test/test_direct_b.py::TestB::test_two"
         scoped, full = "test/test_scoped.py", "test/test_full.py"
-        self.answer([[direct_a, 3.0, 3.0], [f"{scoped}::TestCls::test_a", 1.0, 1.0]])
         runs = ["test_direct", "test_direct_b", "test_scoped", "test_full"]
         local = LocalModal(self, runs, cores=8, built="0.00")
         classes = local.modal.App.return_value.cls
@@ -979,7 +1026,7 @@ class TestRepo(TestCase):
             return document["tests"], document["outcomes"]["passed"]
 
         # Tests that are named by their ids need no collecting. Listing them starts
-        # no container: it asks only for CI's times
+        # no container: it only reads the shared timing history
         code, document, _ = local.run_tests({"test_direct": [direct_a]}, listing=True)
         local.modal.App.assert_not_called()
         local.fetch.assert_called_once()
@@ -1739,6 +1786,7 @@ class TestPytestIntegration(TestCase):
 
 @skipIfWindows(msg="ramjet runs on Linux and macOS")
 @unittest.skipUnless(HAS_MODAL, "needs modal")
+@instantiate_parametrized_tests
 class TestTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
     THIS = "tools/ramjet/test_ramjet"  # this file, as run_test.py names it
@@ -1753,7 +1801,15 @@ class TestTest(TestCase):
     def test_names(self) -> None:
         file_id = f"test/{self.THIS}.py"
         self.assertEqual(test.names([file_id]), {self.THIS: [file_id]})
-        self.assertEqual(test.names(["test/tools/ramjet"]), {self.THIS: [file_id]})
+        files = {
+            self.THIS,
+            "tools/ramjet/test_times",
+            "tools/ramjet/test_timing_store",
+            "tools/ramjet/test_worker_sample",
+        }
+        self.assertEqual(
+            test.names(["test/tools/ramjet"]), {f: [f"test/{f}.py"] for f in files}
+        )
         node_id = f"{file_id}::TestCli::test_parse_args"
         both = [node_id, file_id]
         self.assertEqual(test.names(both), {self.THIS: both})
@@ -1778,9 +1834,9 @@ class TestTest(TestCase):
                 test.names([path])
         # The files that only a directory names: one that is named too is not
         # its directory's, whereas a node id in it changes nothing
-        directory, files = "test/tools/ramjet", {self.THIS}
+        directory = "test/tools/ramjet"
         asked = [([directory], files), ([directory, node_id], files)]
-        asked += [([file_id], set()), ([directory, file_id], set())]
+        asked += [([file_id], set()), ([directory, file_id], files - {self.THIS})]
         for paths, named in asked:
             self.assertEqual(test.directory_files(paths), named)
 
@@ -2007,72 +2063,231 @@ class TestTest(TestCase):
         self.assertEqual(data["serial"], both)
 
     def test_timed(self) -> None:
-        kept = {
-            "test_a": ["test/test_a.py::A::test_here", "test/test_a.py::A::test_other"],
-            "test_b": [f"test/test_b.py::B::test_{n}" for n in range(4)],
-            "test_new": ["test/test_new.py::New::test_new"],
-        }
-        ci = {
-            "test/test_a.py::A::test_here": (4.0, 1.0),
-            "test/test_a.py::A::test_other": (None, 2.0),
-            "test/test_b.py::B::test_0": (1.0, 5.0),
-            "test/test_b.py::B::test_2": (3.0, 5.0),
-        }
-        size = run.resources("L4", None, None)
-
-        def timed(tests: Any, answer: Any, *given: Any, **more: Any) -> tuple[Any, Any]:
-            """CI's seconds for each file's tests, in the time they take here, given
-            what CI answers, and the mock that it was asked through."""
-            with mock.patch.object(times, "fetch", return_value=answer) as fetch:
-                found = test.timed(tests, size, *given, **more)
-            ids = {name: [nodeid for nodeid, _ in found[name]] for name in found}
-            self.assertEqual(ids, tests)
-            here = {name: [s / test.SLOWDOWN for _, s in found[name]] for name in found}
-            return here, fetch
-
+        ids = [f"test/test_a.py::T::test_{n}" for n in range(7)]
+        found = test.Found(kept={"test_a": ids}, serial={"test_a": {ids[-1]}})
+        timings = test.RunTimes("cpu", {"test_a": times.digest("content")})
+        pool = timings.group("test_a", "pool")
+        exact = {times.digest(n): (i + 1) * 1000 for i, n in enumerate(ids[:4])}
+        related = {times.digest(ids[0]): 6000, times.digest(ids[4]): 5000}
+        for history, values in [(timings.history, exact), (timings.related, related)]:
+            raw = times.encode(timings.profile, {pool: values})
+            history.merge(json.loads(gzip.decompress(raw)))
         with self.assertLogs(test.log, "DEBUG") as logs:
-            seconds, fetch = timed(kept, ci)
-        asked = {"test/test_a.py": 2, "test/test_b.py": 4, "test/test_new.py": 1}
-        fetch.assert_called_once_with(asked, "NVIDIA L4", 1, slow=False)
-        # CI's seconds: here, else anywhere, else its file's median, else a guess
-        expected = {"test_a": [4.0, 2.0], "test_b": [1.0, 2.0, 3.0, 2.0]}
-        self.assertEqual(seconds, {**expected, "test_new": [test.GUESS_SECONDS]})
-        sources = "3 tests with 1 x NVIDIA L4, 1 on other machines, 3 guessed"
-        logged = [f"{r.levelname} {r.getMessage()}" for r in logs.records]
-        self.assertEqual(logged, [f"DEBUG CI's times: {sources}"])
-        # Times that were asked for before, in vain, are not asked for again: each
-        # test is a guess
-        prefetched = test.Prefetched()
-        prefetched.done.set()
-        seconds, fetch = timed(kept, {}, prefetched)
-        fetch.assert_not_called()
-        guesses = {name: [test.GUESS_SECONDS] * len(ids) for name, ids in kept.items()}
-        self.assertEqual(seconds, guesses)
-        # A file whose tests each run in a process of their own: each takes the
-        # file's start as well
-        sub, usual = "test/test_sub.py::Sub::test_a", "test/test_usual.py::U::test_b"
-        tests = {"test_sub": [sub], "test_usual": [usual]}
-        ci = {sub: (1.0, 1.0), usual: (2.0, 2.0)}
-        starts = {"test_sub": 12.0, "test_usual": 5.0}
-        seconds, _ = timed(tests, ci, subproc={"test_sub"}, starts=starts)
-        self.assertAlmostEqual(seconds["test_sub"][0], 1.0 + 12.0 / test.SLOWDOWN)
-        self.assertAlmostEqual(seconds["test_usual"][0], 2.0)
-        # The tests of test/slow_tests.json are skipped unless the slow ones run:
-        # they take no time then, and are no part of their file's median, which is
-        # what a test that CI hasn't run takes
+            estimates = test.timed(found.kept, timings, found)
+        # The file median is specific to this pool. Serial work remains cold.
+        self.assertEqual(
+            estimates["test_a"], list(zip(ids, [1, 2, 3, 4, 5, 3, test.GUESS_SECONDS]))
+        )
+        self.assertIn("4 exact, 1 related GPU, 1 file median, 1 cold", logs.output[-1])
+        timings.sources["test_a"] = times.digest("modified")
+        self.assertEqual(
+            test.timed(found.kept, timings, found)["test_a"],
+            list(zip(ids, [1, 2, 3, 4] + [test.GUESS_SECONDS] * 3)),
+        )
+
+    def test_timed_subprocess_and_slow(self) -> None:
         suite = "test/test_s.py::MySuiteCUDA::test_"
-        huge, fast, unseen = f"{suite}huge", f"{suite}fast", f"{suite}unseen"
-        tests = {"test_s": [huge, fast, unseen]}
-        ci = {huge: (600.0, 600.0), fast: (2.0, 2.0)}
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "test").mkdir()
-            slow_tests = json.dumps({"test_huge (__main__.MySuite)": 600.0})
-            Path(tmp, "test/slow_tests.json").write_text(slow_tests)
-            with mock.patch.object(test, "repo_root", return_value=Path(tmp)):
-                skipped, _ = timed(tests, ci, slow=False)
-                ran, _ = timed(tests, ci, slow=True)
-        self.assertEqual(skipped, {"test_s": [0.0, 2.0, 2.0]})
-        self.assertAlmostEqual(ran["test_s"][0], 600.0)
+        huge, fast = f"{suite}huge", f"{suite}fast"
+        tests = {"test_s": [huge, fast]}
+        found = test.Found(kept=tests, starts={"test_s": 12.0})
+        timings = measurements({huge: 600.0, fast: 2.0})
+        timings.subproc.add("test_s")
+        with mock.patch.object(
+            test, "_load_slow_tests", return_value={"test_huge": ("MySuite",)}
+        ):
+            skipped = test.timed(tests, timings, found)
+            timings.slow = True
+            ran = test.timed(tests, timings, found)
+        self.assertEqual(skipped, {"test_s": [(huge, 12.0), (fast, 14.0)]})
+        self.assertEqual(ran, {"test_s": [(huge, 612.0), (fast, 14.0)]})
+
+    @parametrize("hits", [0, 5])
+    def test_cold_plan(self, hits: int) -> None:
+        ids = [f"test/test_a.py::test_op[{i}]" for i in range(25399)]
+        found = test.Found(kept={"test_a": ids})
+        resources = run.resources("T4", 4, 16384)
+        timings = measurements(dict.fromkeys(ids[:hits], 8.38))
+        shards, cap = test.plan(found, resources, 2, None, timings, {}, rate=Decimal(1))
+        self.assertCountEqual([nid for s in shards for nid in s.nodeids()], ids)
+        workers = test.containers_needed(shards, cap, 2)
+        self.assertGreater(workers, 1)
+        self.assertLess(workers, 10)
+
+    @parametrize("mode", ["slow", "fast", "outlier", "lost"])
+    def test_sample_plan(self, mode: str) -> None:
+        ids = [f"test/x.py::Suite{i % 4}::test_{i}" for i in range(6200)]
+        solo = "test/x.py::Serial::test_alone"
+        found = test.Found(kept={"x": ids + [solo]}, serial={"x": {solo}})
+        resources = run.resources("L4", 4, 16384)
+        sampling = test.Sampling(3, Decimal(1))
+        unset = ("PYTORCH_TESTING_DEVICE_ONLY_FOR",)
+        old, cap = test.plan(
+            found,
+            resources,
+            3,
+            None,
+            measurements({ids[0]: 4}),
+            {},
+            rate=sampling.rate,
+            unset_env={"x": unset},
+            sampling=sampling,
+        )
+        pilots = sampling.samples["x"]
+        selected = [nid for n in pilots for nid in sampling.shards[n - 1].nodeids()]
+        self.assertLessEqual(len(selected), test.SAMPLE_SIZE)
+        self.assertNotIn(ids[0], selected)
+        self.assertNotIn(solo, selected)
+        self.assertEqual(len({worker.identity(nid)[1] for nid in selected}), 4)
+        if mode != "lost":
+            sampling.finished.update(pilots)
+            sampling.seconds = {
+                n: [0.5 if mode == "slow" else 0.01] * 10 for n in pilots
+            }
+            if mode == "outlier":
+                for row in sampling.seconds.values():
+                    row[0] = 8.0
+            self.assertTrue(sampling.ready(4, 0))
+        else:
+            self.assertFalse(sampling.ready(4, 0))
+            self.assertTrue(sampling.ready(test.SAMPLE_DEADLINE, 0))
+        first = sampling.sent
+        sampling.advance(test.SAMPLE_DEADLINE, 0)
+        self.assertFalse(sampling.pending)
+        shards = sampling.shards
+        self.assertEqual(sampling.sent, len(shards))
+        self.assertEqual(len(shards[first:]) > len(old), mode == "slow")
+        self.assertCountEqual(
+            [nid for s in shards for nid in s.nodeids()], ids + [solo]
+        )
+        self.assertTrue(all(s.unset_env == unset for s in shards))
+        self.assertEqual([s.nodeids() for s in shards if s.pool == "solo"], [[solo]])
+
+    def test_share_sample_budget(self) -> None:
+        cases = {
+            name: [f"test/{name}.py::T::test_{i}" for i in range(25400)]
+            for name in ("a", "b")
+        }
+        found = test.Found(kept=cases, starts={"b": 32})
+        sampling = test.Sampling(3, Decimal(1))
+        test.plan(
+            found,
+            run.resources("L4", 4, 16384),
+            3,
+            None,
+            test.RunTimes("empty", {}),
+            {"direct": ["test/direct.py::test_x"]},
+            rate=sampling.rate,
+            sampling=sampling,
+        )
+        self.assertEqual(set(sampling.samples), set(cases))
+        self.assertEqual(sampling.timeout, 52)
+        chosen = [n for group in sampling.samples.values() for n in group]
+        self.assertEqual(
+            sum(sampling.shards[n - 1].size for n in chosen), test.SAMPLE_SIZE
+        )
+        for n in sampling.samples["a"]:
+            sampling.seconds[n] = [0.4] * 9
+        self.assertFalse(sampling.ready(1, 0))
+        self.assertIsNone(sampling.deadline)
+        for n in sampling.samples["b"]:
+            sampling.seconds[n] = [0.01] * 9
+        self.assertFalse(sampling.ready(15, 0))
+        self.assertTrue(sampling.ready(25, 0))
+        sampling.finished.update(chosen)
+        first = sampling.sent
+        sampling.advance(25, 0)
+        expected = [nid for values in cases.values() for nid in values] + [
+            "test/direct.py::test_x"
+        ]
+        self.assertCountEqual(
+            [nid for s in sampling.shards for nid in s.nodeids()], expected
+        )
+        rest = sampling.shards[first:]
+        self.assertGreater(
+            sum("a" in s.tests for s in rest), sum("b" in s.tests for s in rest)
+        )
+
+    def test_sample_respects_dispatched_work(self) -> None:
+        ids = [f"test/x.py::T::test_{i}" for i in range(6200)]
+        sampling = test.Sampling(3, Decimal(1))
+        test.plan(
+            test.Found(kept={"x": ids}),
+            run.resources("L4", 4, 16384),
+            3,
+            None,
+            test.RunTimes("empty", {}),
+            {},
+            rate=sampling.rate,
+            sampling=sampling,
+        )
+        for n in sampling.samples["x"]:
+            sampling.seconds[n] = [0.4] * 11
+            sampling.finished.add(n)
+        first = sampling.sent
+        sampling.advance(10, 0, concurrent=250)
+        tail = sampling.shards[first:]
+        self.assertLessEqual(test.wall_seconds(tail, None, 3), 250)
+        self.assertLess(test.containers_needed(tail, None, 3), 7)
+
+    def test_sample_dispatch(self) -> None:
+        ids = [f"test/x.py::T::test_{i}" for i in range(9000)]
+        found = test.Found(kept={"x": ids})
+        sampling = test.Sampling(3, Decimal(1))
+        test.plan(
+            found,
+            run.resources("L4", 4, 16384),
+            3,
+            None,
+            measurements({}),
+            {},
+            rate=sampling.rate,
+            sampling=sampling,
+        )
+        pilots = sampling.sent
+        late = threading.Event()
+        waves = []
+        phases = []
+        workers = mock.MagicMock()
+        method = workers.return_value.run
+        method.get_current_stats.return_value.num_total_runners = 3
+        state = progress.Running(
+            progress.Meter("L4", sampling.rate), sampling.shards, procs=3
+        )
+
+        def dispatch(calls: Any, **options: Any) -> Any:
+            waves.append([n for n, *_ in calls])
+            phases.append(progress.line(state, time.monotonic()).split()[0])
+            if options["kwargs"].get("sample"):
+                # The last pilot keeps running until some more work goes out.
+                for n, *_ in calls[:-1]:
+                    yield result(n, sample_seconds=[0.4] * 10)
+                if not late.wait(5):
+                    raise AssertionError("tail blocked behind a sample")
+                yield result(calls[-1][0], sample_seconds=[0.01] * 10)
+            else:
+                late.set()
+                yield from (result(n) for n, *_ in calls)
+
+        method.starmap.side_effect = dispatch
+        fleet = test.Fleet(workers, workers, "")
+        with (
+            mock.patch.object(test.modal, "Queue") as queue,
+            mock.patch.object(progress, "POLL_SECONDS", 0.01),
+        ):
+            messages = queue.ephemeral.return_value.__enter__.return_value
+            messages.get_many.return_value = [(pilots, "ta-1", 1, {}, {}, [10.0])]
+            results = list(test.run(fleet, {}, state, sampling))
+        self.assertEqual(phases, ["testing"] * 3)
+        self.assertEqual(
+            [n for wave in waves for n in wave], list(range(1, len(results) + 1))
+        )
+        self.assertCountEqual(
+            [r["shard"] for r in results], list(range(1, len(results) + 1))
+        )
+        self.assertEqual(state.tests(), (len(ids), len(ids)))
+        self.assertCountEqual(
+            [nid for s in sampling.shards for nid in s.nodeids()], ids
+        )
 
     def test_at_once(self) -> None:
         cores = "running 6 test processes at once: 8 cores fit no more"
@@ -2564,6 +2779,33 @@ class TestTest(TestCase):
         queue.get_many.assert_called_with(test.QUEUE_ITEMS, block=False)
         self.assertEqual(meter.spent.keys(), {"waiting", "collecting", "running"})
 
+    def test_skip_timings(self) -> None:
+        ids = [f"test/test_a.py::test_{i}" for i in range(5)]
+        found = test.Found(kept={"test_a": ids})
+        timings = test.RunTimes("test", {"test_a": times.digest("source")})
+        lines = [
+            json.loads(run_line(nid, state, at=10))
+            for nid, state in zip(
+                ids, ["passed", "skipped", "passed", "passed", "skipped"]
+            )
+        ]
+        lines[0]["ended_at"] = lines[1]["ended_at"] = 10
+        lines[2]["ended_at"] = 9
+        lines[3]["rerun_number"] = 1
+        lines.append(lines[4])
+        durations: dict[str, int] = {}
+        reports = {"one.jsonl": "\n".join(map(json.dumps, lines))}
+        verdicts = test.outcomes(reports, ids, durations)
+        self.assertEqual(durations, {ids[0]: 1, ids[1]: 1})
+        timings.record(test.Shard(1.0, found.kept), durations, verdicts)
+        data = times.encode(timings.profile, timings.observed)
+        timings.history.merge(json.loads(gzip.decompress(data)))
+        local = test.timed(found.kept, timings, found)["test_a"]
+        self.assertEqual(local[:2], [(ids[0], 0.001), (ids[1], 0.001)])
+        timings.related, timings.history = timings.history, times.History()
+        other = test.timed(found.kept, timings, found)["test_a"]
+        self.assertEqual(other[:2], [(ids[0], 0.001), (ids[1], test.GUESS_SECONDS)])
+
     def test_outcomes(self) -> None:
         a = "test/test_a.py::A::"
         boom = "AssertionError: boom\n\nmore"
@@ -2597,7 +2839,14 @@ class TestTest(TestCase):
             f"{a}test_crash": ("crashed", "exit code -6 (SIGIOT)"),
             f"{a}test_missing": ("not_run", ""),  # the line of its run is torn
         }
-        self.assertEqual(test.outcomes(reports, list(sent)), sent)
+        durations: dict[str, int] = {}
+        self.assertEqual(test.outcomes(reports, list(sent), durations), sent)
+        expected = {
+            nid: 15
+            for nid, (state, _) in sent.items()
+            if state in ("passed", "skipped")
+        }
+        self.assertEqual(durations, expected)
         # Multi-backend runs (test_distributed): a trailing skip from another
         # backend must not mask an earlier pass, failure, or flaky outcome
         multi = {
@@ -2824,7 +3073,9 @@ class TestTest(TestCase):
                 work = (fleet, shards, told_all, Path(tmp, "out"), meter, asked, [])
                 with self.assertLogs(test.log, "INFO") as logs:
                     with contextlib.redirect_stdout(io.StringIO()) as stdout:
-                        self.assertEqual(test.execute(*work), 1)
+                        timings = test.RunTimes("test", {"test_e": times.digest("e")})
+                        self.assertEqual(test.execute(*work, timings=timings), 1)
+                        self.assertEqual(timings.observed, {})
             document = json.loads(stdout.getvalue())
             failure = {"nodeid": "shard 1", "outcome": outcome}
             failure |= {"message": f"exited {code}", "log": f"{tmp}/out/shard-1.log"}
@@ -2970,17 +3221,17 @@ class TestTest(TestCase):
         # A test longer than a shard is one of its own, and makes no more of the
         # rest: 600 s beside 790 s of short tests are 1 + 7 shards
         short = [(f"x::{i}", 10.0) for i in range(79)]
-        shards = test._pack_pool("pool", {"x": [("x::big", 600.0), *short]}, {}, None)
+        shards = test.sharded({"x": [("x::big", 600.0), *short]}, [], {}, None)
         self.assertEqual((len(shards), shards[0].tests), (8, {"x": ["x::big"]}))
         rest = [shard.seconds - test.START_SECONDS for shard in shards[1:]]
         self.assertTrue(110.0 <= min(rest) <= max(rest) <= 120.0, rest)
         # ... nor where the slots are few
         short = [(f"x::{i}", 20.0) for i in range(4)]
-        shards = test._pack_pool("pool", {"x": [("x::big", 600.0), *short]}, {}, 1)
+        shards = test.sharded({"x": [("x::big", 600.0), *short]}, [], {}, 1)
         self.assertEqual(len(shards), 2)
         x = [("x::big", 600.0), *((f"x::{i}", 10.0) for i in range(24))]
         y = [(f"y::{i}", 10.0) for i in range(36)]
-        shards = test._pack_pool("pool", {"x": x, "y": y}, {}, 3)
+        shards = test.sharded({"x": x, "y": y}, [], {}, 3)
         self.assertEqual(sorted(file for s in shards for file in s.tests), list("xxyy"))
 
     def test_capped(self) -> None:
@@ -3035,7 +3286,7 @@ class TestTest(TestCase):
         packed = [size for bucket in buckets for size in bucket]
         self.assertEqual(sorted(packed), sorted(sizes))
         self.assertEqual((len(buckets), max(map(len, buckets))), (3, 3))
-        # --max-containers: none, as for 0 and less, is no cap
+        # Only positive limits apply to collection
         caps = [test.container_cap(n) for n in (None, 0, -5, 12)]
         self.assertEqual(caps, [None, None, None, 12])
         # It caps the containers of both pools: with one, the pools take turns
@@ -3054,14 +3305,112 @@ class TestTest(TestCase):
         # A cap that doesn't bind changes nothing of the plan
         names = [f"f{i}" for i in range(10)]
         files = {n: [f"test/{n}.py::T::t{j}" for j in range(18)] for n in names}
-        prefetched, ci = test.Prefetched(), 10.0 / test.SLOWDOWN
-        prefetched.data = {nid: (ci, ci) for ids in files.values() for nid in ids}
-        prefetched.done.set()
+        history = measurements({nid: 10.0 for ids in files.values() for nid in ids})
         found = test.Found(kept=files, starts=dict.fromkeys(files, test.START_SECONDS))
         size = run.resources("L4", 4, 16384)
-        plans = [test.plan(found, size, 3, cap, prefetched, {}) for cap in (160, None)]
+        plans = [
+            test.plan(found, size, 3, cap, history, {}, rate=rate)[0]
+            for cap in (160, 0)
+        ]
         capped, free = ([shard.seconds for shard in plan] for plan in plans)
         self.assertEqual(capped, free)
+
+    @parametrize(
+        "gpu,number,seconds,expected",
+        [
+            (None, 80, 155, 1),
+            ("L4", 80, 155, 2),
+            ("L4", 200, 155, 5),
+            ("L4", 80, 140, None),
+        ],
+    )
+    def test_auto_containers(
+        self, gpu: str | None, number: int, seconds: int, expected: int | None
+    ) -> None:
+        names = {"a": [f"a::{i}" for i in range(number)], "b": ["b::0"]}
+        found = test.Found(kept=names)
+        timings = measurements({**dict.fromkeys(names["a"], 10), "b::0": seconds})
+        size = run.resources(gpu, 8, 32768)
+        procs = test.at_once(size, quiet=True)
+        rate = Decimal(1)
+
+        def plan(cap: int | None) -> tuple[list[test.Shard], int | None]:
+            return test.plan(found, size, procs, cap, timings, {}, rate=rate)
+
+        free, limit = plan(0)
+        self.assertIsNone(limit)
+        shards, cap = plan(None)
+        self.assertEqual(cap, expected)
+        self.assertCountEqual(
+            [nid for shard in shards for nid in shard.nodeids()], [*names["a"], "b::0"]
+        )
+        if cap is None:
+            self.assertEqual(shards, free)
+        else:
+            self.assertLessEqual(test.containers_needed(shards, None, procs), cap)
+            self.assertLess(
+                test.priced(shards, rate, procs), test.priced(free, rate, procs)
+            )
+            self.assertLessEqual(
+                test.wall_seconds(shards, cap, procs),
+                1.05 * test.wall_seconds(free, None, procs),
+            )
+        self.assertEqual(plan(-1), (free, None))
+        self.assertEqual(plan(1)[1], 1)
+
+    @parametrize("isolated", [1, 2])
+    def test_auto_containers_direct(self, isolated: int) -> None:
+        batch = [f"a::{i}" for i in range(80)]
+        found = test.Found(kept={"a": batch, "b": ["b::slow"]})
+        direct = {f"c{i}": [f"c{i}::named"] for i in range(isolated)}
+        ids = [*batch, *(tests[0] for tests in direct.values())]
+        timings = measurements({**dict.fromkeys(ids, 10), "b::slow": 155})
+        shards, cap = test.plan(
+            found,
+            run.resources("L4", 8, 32768),
+            3,
+            None,
+            timings,
+            direct,
+            rate=Decimal(1),
+        )
+        # Each named test needs its own container, however little work it adds.
+        self.assertEqual(cap, 2 + isolated)
+        self.assertEqual(test.shard_caps(shards, cap, 3), (2, isolated))
+        self.assertEqual(test.containers_needed(shards, None, 3), cap)
+        self.assertEqual(test.wall_seconds(shards, cap, 3), 168)
+
+    def test_auto_containers_mixed(self) -> None:
+        shared = [f"a::{i}" for i in range(80)]
+        found = test.Found(
+            kept={"a": [*shared, "a::serial"]}, serial={"a": {"a::serial"}}
+        )
+        timings = measurements(
+            {**dict.fromkeys(shared, 10), "a::serial": 500, "b::named": 10}
+        )
+        extra = test.Shard(10, {"a": ["a::extra"]}, "solo", ("A",))
+        shards, cap = test.plan(
+            found,
+            run.resources("L4", 4, 16384),
+            3,
+            None,
+            timings,
+            {"b": ["b::named"]},
+            rate=Decimal(1),
+            extra_shards=[extra],
+            unset_env={"b": ("B",)},
+        )
+        # A long serial test leaves room for a second wave in the time budget.
+        # Automatic sizing still leaves room to start every shard at once.
+        self.assertEqual(cap, 5)
+        self.assertEqual(test.shard_caps(shards, cap, 3), (2, 3))
+        pool, solo = test.by_pool(shards)
+        self.assertEqual(len(pool), 6)
+        self.assertCountEqual([nid for s in pool for nid in s.nodeids()], shared)
+        self.assertCountEqual(
+            [(s.nodeids(), s.unset_env) for s in solo],
+            [(["a::serial"], ()), (["a::extra"], ("A",)), (["b::named"], ("B",))],
+        )
 
     def test_run_pools(self) -> None:
         queues = mock.patch.object(test.modal, "Queue").start()
@@ -3111,6 +3460,11 @@ class TestTest(TestCase):
         legacy = mock.Mock(spec=["update_autoscaler"])  # as Modal named it before
         test._set_max_containers(legacy, 7)
         legacy.update_autoscaler.assert_called_once_with(max_containers=7)
+        # The selected cap also reaches a fleet booted with no limit for collection.
+        _, pool, _ = ran(many[:12], cap=3, procs=3)
+        pool.autoscaler.update.assert_called_once_with(max_containers=3)
+        _, _, solo = ran(many[12:], cap=2, procs=3)
+        solo.autoscaler.update.assert_called_once_with(max_containers=2)
         # With one container, the pools take turns
         del order[:]
         ran(shards, cap=1, procs=3)

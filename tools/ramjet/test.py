@@ -10,15 +10,17 @@ import itertools
 import json
 import math
 import queue as stdlib_queue
+import random
 import shlex
 import statistics
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -26,7 +28,7 @@ from typing import Any, NamedTuple, TypeVar
 
 import modal
 
-from tools.ramjet import progress, sync, times, worker
+from tools.ramjet import progress, sync, times, timing_store, worker
 from tools.ramjet.common import count, INTERRUPTED, repo_root
 from tools.ramjet.lineage import Build, is_secret_env
 from tools.ramjet.logger import bold, CONTINUED, dim, log, magenta, red, RING
@@ -91,6 +93,8 @@ HANDOVER_SECONDS = 15
 MIN_SHARD_SECONDS = 120.0
 SOLO_MIN_SHARD_SECONDS = 240.0
 MAX_BOUND_SHARD_SECONDS = 240.0
+# The default may trade this much estimated execution time for cheaper shards.
+MAX_SLOWDOWN_PERCENT = 5
 # Cap files packed into one multi-file shard so one slow/retrying/hanging file
 # cannot stall or abort a large bundle of unrelated small files
 MAX_FILES_PER_SHARD = 8
@@ -98,17 +102,14 @@ START_OVERHEAD_RATIO = 3.0
 # Per-process startup inside run_test.py is ~half of --collect-only (which also
 # prints every nodeid)
 COLLECT_STARTUP_RATIO = 0.5
-PREFETCH_TESTS_PER_FILE = 2_000  # ~50 files per ClickHouse query during prefetch
 GPU_MEMORY_WARN_RATIO = 0.9
 QUEUE_ITEMS = 5000  # what a Modal Queue holds at most: all there is, in one call
-# A container's seconds per second of CI, and cold Python + torch + pytest startup
-# cost per file inside run_test.py (measured median ~8.3 s on L4, ~6.6-8.5 s on CPU)
-SLOWDOWN = 2.28
+# Python, torch and pytest startup per file inside run_test.py.
 START_SECONDS = 8.0
-# CI's mean for a test, for the tests of a file it has timed none of
-GUESS_SECONDS = 0.3
-# Single-file direct targets with at most this many tests run as one shard
-# without querying ClickHouse for per-test times
+# Rounded mean of per-case medians from CPU, T4, L4 and A10G Modal runs.
+GUESS_SECONDS = 0.1
+MIN_FILE_SAMPLES = 5
+# Small, fully qualified selections skip both collection and timing lookups.
 DIRECT_NOSPLIT = 16
 # Pytest flags that can filter or deselect tests, requiring collection
 _FILTER_SHORT = ("-k", "-m", "-p")
@@ -149,23 +150,11 @@ FileRun = tuple[str, float, list[str]]  # (file name, wall seconds, node ids)
 Shards = Sequence[progress.Planned]
 
 
-@dataclass
-class Prefetched:
-    """Background ClickHouse query result started in parallel with container boot
-    on a daemon thread so early exit never blocks."""
-
-    done: threading.Event = field(default_factory=threading.Event)
-    data: dict[str, times.Seconds] = field(default_factory=dict)
-
-    def wait(self) -> dict[str, times.Seconds]:
-        self.done.wait()
-        return self.data
-
-
 class Fleet(NamedTuple):
     collector: modal.Cls  # max_inputs=1: multi-batch collect and solo shards
     pool: modal.Cls  # max_inputs=procs: concurrent worker pool
     address: str
+    cap: int | None = None
 
 
 @dataclass
@@ -439,7 +428,7 @@ def container_env(
 
 
 def container_cap(max_containers: int | None) -> int | None:
-    """Resolve --max-containers: None or <= 0 is unbounded; positive caps total containers."""
+    """Only an explicit positive cap applies before collection."""
     return max_containers if max_containers and max_containers > 0 else None
 
 
@@ -500,7 +489,7 @@ def fleet(
         stopped: KeyboardInterrupt | None = None
         with app.run():  # its containers stop when ramjet does, Ctrl-C included
             try:
-                yield Fleet(collector, pool, app.get_dashboard_url())
+                yield Fleet(collector, pool, app.get_dashboard_url(), cap)
             except KeyboardInterrupt as stop:
                 stopped = stop
                 raise
@@ -599,64 +588,222 @@ def _is_slow_test(nodeid: str, slow_tests: Mapping[str, tuple[str, ...]]) -> boo
     )
 
 
+@dataclass
+class RunTimes:
+    """Read the shared history once and collect this run's observations separately."""
+
+    profile: str
+    sources: dict[str, str]
+    slow: bool = False
+    modes: tuple[str, ...] = ()
+    subproc: set[str] = field(default_factory=set)
+    history: times.History = field(default_factory=times.History)
+    related: times.History = field(default_factory=times.History)
+    observed: times.Timings = field(default_factory=dict)
+
+    def group(self, name: str, pool: str) -> times.Group:
+        return times.Group(
+            times.digest(f"test/{name}.py"),
+            self.sources.get(name, ""),
+            pool,
+            name in self.subproc,
+            self.slow,
+            self.modes,
+        )
+
+    def record(
+        self,
+        shard: Shard,
+        durations: dict[str, int],
+        verdicts: dict[str, tuple[str, str]],
+    ) -> None:
+        for name, ids in shard.tests.items():
+            if name not in self.sources:
+                continue
+            group = self.group(name, shard.pool)
+            skipped = _skip_group(group)
+            for nid in ids:
+                if nid in durations:
+                    key = skipped if verdicts[nid][0] == "skipped" else group
+                    self.observed.setdefault(key, {})[times.digest(nid)] = durations[
+                        nid
+                    ]
+
+    def save(self) -> None:
+        if not self.observed:
+            return
+
+        def upload() -> None:
+            try:
+                timing_store.save(
+                    self.profile, times.encode(self.profile, self.observed)
+                )
+            except Exception as error:
+                log.debug("could not share test timings: %s", error)
+
+        # A storage outage must not block a completed test run.
+        thread = threading.Thread(target=upload, name="ramjet-times", daemon=True)
+        thread.start()
+        thread.join(timeout=10)
+
+
+def _skip_group(group: times.Group) -> times.Group:
+    # A skip on one device tells us nothing about a pass on a different device.
+    return replace(group, modes=tuple(sorted((*group.modes, "skipped"))))
+
+
+def _sources(commit: str, names: Collection[str]) -> dict[str, str]:
+    """Hash the exact files the workers receive, even if edited during a build."""
+    sources = {}
+    try:
+        with subprocess.Popen(
+            ["git", "cat-file", "--batch"],
+            cwd=repo_root(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as git:
+            if not git.stdin or not git.stdout:
+                return {}
+            for name in names:
+                if "\n" in name:
+                    continue
+                git.stdin.write(f"{commit}:test/{name}.py\n".encode())
+                git.stdin.flush()
+                header = git.stdout.readline().split()
+                if len(header) == 3 and header[1] == b"blob":
+                    data = git.stdout.read(int(header[2]))
+                    if git.stdout.read(1) != b"\n":
+                        break
+                    sources[name] = times.digest(data)
+    except (OSError, ValueError) as error:
+        log.debug("could not fingerprint test files: %s", error)
+    return sources
+
+
+def _timings(
+    resources: Resources,
+    procs: int,
+    threads: int,
+    env: Mapping[str, str],
+    sources: dict[str, str],
+) -> RunTimes:
+    gpu = resources.gpu
+    device = f"{GPUS[gpu_name(gpu)].rate_name}x{gpu_count(gpu)}" if gpu else "cpu"
+    profile = f"{device}-c{resources.cpu}-m{resources.memory}-p{procs}-t{threads}"
+    modes = tuple(
+        mode.lower()
+        for mode in ("AOT_EAGER", "CROSSREF", "DYNAMO", "INDUCTOR", "SLOW_GRADCHECK")
+        if env.get(f"PYTORCH_TEST_WITH_{mode}") == "1"
+    )
+    return RunTimes(profile, sources, env.get("PYTORCH_TEST_WITH_SLOW") == "1", modes)
+
+
+def _prefetch(timings: RunTimes) -> Callable[[float], None]:
+    """Overlap shared storage with collection. Never change estimates mid-plan."""
+    result = None
+
+    def fetch() -> None:
+        nonlocal result
+        try:
+            result = timing_store.fetch(timings.profile)
+        except Exception as error:
+            log.debug("could not read shared test timings: %s", error)
+
+    thread = threading.Thread(target=fetch, name="ramjet-prefetch", daemon=True)
+    thread.start()
+
+    def finish(timeout: float) -> None:
+        thread.join(timeout)
+        if result is not None:
+            timings.history, timings.related = result
+        else:
+            log.debug("planning without shared test timings")
+
+    return finish
+
+
 def timed(
     kept: dict[str, list[str]],
-    resources: Resources,
-    prefetched: Prefetched | None = None,
-    *,
-    subproc: Collection[str] | None = None,
-    starts: Mapping[str, float] | None = None,
-    slow: bool = False,
+    timings: RunTimes,
+    found: Found,
+    cold_pool: dict[str, list[str]] | None = None,
 ) -> dict[str, Tests]:
-    """Each test with the seconds it should take in a container: SLOWDOWN times CI's
-    time for it on machines with the same GPUs, else on any machine, else the median
-    of its file's tests, plus per-test startup for files whose handler launches each
-    test via --subprocess."""
-    files = {f"test/{name}.py": len(ids) for name, ids in kept.items()}
-    device = GPUS[gpu_name(resources.gpu)].device_name if resources.gpu else ""
-    gpus = gpu_count(resources.gpu)
-    if prefetched is not None:
-        ci = prefetched.wait()
-        if (
-            not ci
-            and len(files) > 1
-            and sum(files.values()) > times.BATCH
-            and any(n > PREFETCH_TESTS_PER_FILE for n in files.values())
-        ):
-            # Prefetch guessed test counts per file; retry with exact counts when
-            # a large file could have caused a batch to overflow times.BATCH
-            ci = times.fetch(files, device, gpus, slow=slow)
-    else:
-        ci = times.fetch(files, device, gpus, slow=slow)
-    subproc_set = set(subproc or ())
-    starts_map = starts or {}
-    slow_tests = {} if slow else _load_slow_tests()
-    same = guessed = 0
+    """Use observed Modal seconds, separating solo and pooled work even within a file."""
+    slow_tests = {} if timings.slow else _load_slow_tests()
+    same = other = previous = inferred = cold = skips = 0
     estimates = {}
     for name, ids in kept.items():
-        seconds = []  # CI's for each test, or None for one it has never run
-        is_slow = [bool(slow_tests) and _is_slow_test(nid, slow_tests) for nid in ids]
-        for nodeid in ids:
-            here, anywhere = ci.get(nodeid, (None, None))
-            seconds.append(anywhere if here is None else here)
-            same += here is not None
-        known = [s for s, sk in zip(seconds, is_slow) if s is not None and not sk]
-        typical = statistics.median(known) if known else GUESS_SECONDS
-        guessed += sum(s is None for s in seconds)
+        pool, solo = timings.group(name, "pool"), timings.group(name, "solo")
+        marked = found.serial.get(name, set())
+        isolated = name in found.alone or name not in found.kept
+        groups = [solo if isolated or nid in marked else pool for nid in ids]
+        skipped = {g: _skip_group(g) for g in (pool, solo)}
+        seconds: list[float | None] = []
+        known: dict[times.Group, list[float]] = {pool: [], solo: []}
+        missing: Counter[times.Group] = Counter()
+        for nid, group in zip(ids, groups):
+            if slow_tests and _is_slow_test(nid, slow_tests):
+                seconds.append(0.0)
+                continue
+            key = times.digest(nid)
+            value = timings.history.seconds(group, key)
+            if value is not None:
+                same += 1
+            else:
+                skip = timings.history.seconds(skipped[group], key)
+                if skip is not None:
+                    seconds.append(skip)
+                    skips += 1
+                    continue
+                value = timings.related.seconds(group, key)
+                other += value is not None
+            if value is not None:
+                known[group].append(value)
+            else:
+                missing[group] += 1
+                # An older revision can predict this case, but shouldn't
+                # supply the file median for newly introduced cases.
+                value = timings.history.previous_seconds(group, key)
+                previous += value is not None
+            seconds.append(value)
+        # A focused run of a handful of slow cases can badly overprice a whole file.
+        medians = {
+            group: statistics.median(samples)
+            for group, samples in known.items()
+            if len(samples) >= max(MIN_FILE_SAMPLES, missing[group])
+        }
+        # Large parametrized suites often have thousands of very short cases.
+        # Grow cold work sublinearly until the file has actual observations.
+        guess = min(GUESS_SECONDS, START_SECONDS / math.sqrt(max(1, len(ids))))
         extra = (
-            max(START_SECONDS, starts_map.get(name, START_SECONDS))
-            if name in subproc_set
+            max(START_SECONDS, found.starts.get(name, START_SECONDS))
+            if name in timings.subproc
             else 0.0
         )
-        scaled = [
-            extra if sk else SLOWDOWN * (typical if s is None else s) + extra
-            for s, sk in zip(seconds, is_slow)
-        ]
-        estimates[name] = list(zip(ids, scaled))
-    others = sum(files.values()) - same - guessed
-    on = f"{gpus} x {device}" if gpus else "no GPU"
-    sources = count(same, "test"), on, others, guessed
-    log.debug("CI's times: %s with %s, %d on other machines, %d guessed", *sources)
+        tests = []
+        for nid, group, value in zip(ids, groups, seconds):
+            if value is None:
+                if group in medians:
+                    value = medians[group]
+                    inferred += 1
+                else:
+                    value = guess
+                    cold += 1
+                    if cold_pool is not None and group == pool and not extra:
+                        cold_pool.setdefault(name, []).append(nid)
+            tests.append((nid, value + extra))
+        estimates[name] = tests
+    log.debug(
+        "Modal timings for %s: %d exact, %d related GPU, %d file median, %d cold, %d prior skips, %d older revision",
+        timings.profile,
+        same,
+        other,
+        inferred,
+        cold,
+        skips,
+        previous,
+    )
     return estimates
 
 
@@ -720,47 +867,74 @@ def _pack_file(name: str, tests: Tests, start: float, n: int) -> list[FileRun]:
     ]
 
 
-def _work_shards(tests: Tests, target: float) -> float:
-    """Fractional shards for one file at `target` seconds per shard. Any single
-    test >= target already fills one indivisible shard, so only the rest is
-    divided by target."""
-    oversized = sum(1 for _, s in tests if s >= target)
-    rest = sum(s for _, s in tests if s < target)
-    return oversized + rest / target
+class _File:
+    """One file in one pool. Nearby limits usually give it the same split."""
+
+    def __init__(self, name: str, tests: Tests, start: float, min_shard: float) -> None:
+        self.name = name
+        self.tests = tests
+        self.start = max(START_SECONDS, start)
+        self.body = sum(s for _, s in tests)
+        self.longest = max((s for _, s in tests), default=0.0)
+        target = max(min_shard, START_OVERHEAD_RATIO * self.start)
+        self.natural = max(1, min(len(tests), round(self.work_shards(target))))
+        self.runs: list[FileRun] = []
+
+    def work_shards(self, target: float) -> float:
+        """A test longer than the target already fills one indivisible shard."""
+        if self.longest < target:
+            return self.body / target
+        oversized = sum(1 for _, s in self.tests if s >= target)
+        rest = sum(s for _, s in self.tests if s < target)
+        return oversized + rest / target
+
+    def split(self, n: int) -> list[FileRun]:
+        if len(self.runs) != n:
+            self.runs = _pack_file(self.name, self.tests, self.start, n)
+        return self.runs
+
+
+class _Split(NamedTuple):
+    """A large file's cost and shard count are known before packing its tests."""
+
+    file: _File
+    parts: int
+    pool: str
+    unset_env: tuple[str, ...]
+
+    @property
+    def seconds(self) -> float:
+        return self.file.body + self.parts * self.file.start
+
+
+def _expand(plan: Sequence[Shard | _Split]) -> list[Shard]:
+    shards = []
+    for item in plan:
+        if isinstance(item, _Split):
+            for name, seconds, ids in item.file.split(item.parts):
+                shards.append(Shard(seconds, {name: ids}, item.pool, item.unset_env))
+        else:
+            shards.append(item)
+    return sorted(shards, key=lambda s: -s.seconds)
 
 
 def _pack_pool(
     pool: str,
-    items: dict[str, Tests],
-    starts: Mapping[str, float],
+    items: dict[str, _File],
     slots: int | None,
     *,
     min_shard: float = MIN_SHARD_SECONDS,
     unset_env: tuple[str, ...] = (),
-) -> list[Shard]:
-    """Pack one pool's tests into single-process shards sized from the work (one
-    shard per slot in one wave). Only when a finite container ceiling (`slots`)
-    binds do shards grow up to MAX_BOUND_SHARD_SECONDS in 1 wave before splitting
-    into extra waves."""
+) -> list[Shard | _Split]:
+    """Grow shards up to MAX_BOUND_SHARD_SECONDS before adding waves."""
     if not items:
         return []
     if slots is not None:
         slots = max(slots, 1)
-    file_starts = {
-        name: max(START_SECONDS, starts.get(name, START_SECONDS)) for name in items
-    }
-    file_bodies = {name: sum(s for _, s in tests) for name, tests in items.items()}
-    # Work-sized natural shard count per file: body >= max(min_shard, RATIO * startup)
-    goals = {
-        name: max(min_shard, START_OVERHEAD_RATIO * file_starts[name]) for name in items
-    }
-    natural = {
-        name: max(1, min(len(tests), round(_work_shards(tests, goals[name]))))
-        for name, tests in items.items()
-    }
+    natural = {name: file.natural for name, file in items.items()}
     big_files = [name for name in items if natural[name] > 1]
     small_files = [name for name in items if natural[name] == 1]
-    small_wall = sum(file_starts[n] + file_bodies[n] for n in small_files)
+    small_wall = sum(items[n].start + items[n].body for n in small_files)
     small_min_bins = math.ceil(len(small_files) / MAX_FILES_PER_SHARD)
     small_est = max(
         math.ceil(small_wall / (min_shard + START_SECONDS)),
@@ -777,7 +951,7 @@ def _pack_pool(
         # every file directly from the target so small files never starve big
         # files and no splittable file exceeds bound
         counts = dict.fromkeys(items, 1)
-        total_work = sum(file_bodies[n] for n in big_files) + small_wall
+        total_work = sum(items[n].body for n in big_files) + small_wall
         waves = max(1, math.ceil(total_work / (slots * bound)))
         budget = waves * slots
         target = min(max(total_work / budget, min_shard), bound)
@@ -785,11 +959,12 @@ def _pack_pool(
         small_bound = math.ceil(small_wall / pack_cap)
         min_n = {
             name: max(
-                1, min(len(items[name]), math.ceil(_work_shards(items[name], bound)))
+                1,
+                min(len(items[name].tests), math.ceil(items[name].work_shards(bound))),
             )
             for name in big_files
         }
-        raw = {name: _work_shards(items[name], target) for name in big_files}
+        raw = {name: items[name].work_shards(target) for name in big_files}
         for name in big_files:
             counts[name] = max(min_n[name], min(natural[name], round(raw[name])))
         # Trim rounding excess past the wave boundary without exceeding max bound
@@ -801,36 +976,33 @@ def _pack_pool(
             )
             for name in trimmable[:excess]:
                 counts[name] -= 1
-    big_runs: list[FileRun] = []
-    small_runs: list[FileRun] = []
-    for name, tests in items.items():
-        packed = _pack_file(name, tests, file_starts[name], counts[name])
-        (big_runs if natural[name] > 1 else small_runs).extend(packed)
-    grouped: list[list[FileRun]] = [[run] for run in big_runs]
+    plan: list[Shard | _Split] = [
+        _Split(items[name], counts[name], pool, unset_env) for name in big_files
+    ]
+    small_runs = [run for n in small_files for run in items[n].split(1)]
+    small_groups: list[list[FileRun]] = []
     if small_runs:
         # Pack small files first-fit under pack_cap and MAX_FILES_PER_SHARD; if
         # fragmentation overshoots the remaining wave budget, pack them with LPT
         # into that many bins (still respecting MAX_FILES_PER_SHARD and
         # MAX_BOUND_SHARD_SECONDS + START_SECONDS)
-        small_groups: list[list[FileRun]] = []
+        loads: list[float] = []
         for run in sorted(small_runs, key=lambda r: -r[1]):
-            fit = next(
-                (
-                    group
-                    for group in small_groups
-                    if len(group) < MAX_FILES_PER_SHARD
-                    and sum(other[1] for other in group) + run[1] <= pack_cap
-                ),
-                None,
-            )
-            if fit is None:
-                small_groups.append([run])
+            for i, load in enumerate(loads):
+                if (
+                    load + run[1] <= pack_cap
+                    and len(small_groups[i]) < MAX_FILES_PER_SHARD
+                ):
+                    small_groups[i].append(run)
+                    loads[i] += run[1]
+                    break
             else:
-                fit.append(run)
+                small_groups.append([run])
+                loads.append(run[1])
         if budget is not None:
             small_budget = max(
                 1,
-                budget - len(big_runs),
+                budget - sum(counts[n] for n in big_files),
                 math.ceil(small_wall / (bound + START_SECONDS)),
                 math.ceil(len(small_runs) / MAX_FILES_PER_SHARD),
             )
@@ -844,39 +1016,58 @@ def _pack_pool(
                         max_items=MAX_FILES_PER_SHARD,
                     )
                 ]
-        grouped.extend(small_groups)
-    shards = [
+    plan.extend(
         Shard(
             sum(s for _, s, _ in group),
             {name: ids for name, _, ids in group},
             pool,
             unset_env,
         )
-        for group in grouped
-    ]
-    return sorted(shards, key=lambda shard: -shard.seconds)
+        for group in small_groups
+    )
+    return plan
+
+
+def _split_files(
+    timed: dict[str, Tests],
+    alone: Collection[str],
+    serial: Mapping[str, set[str]],
+    starts: Mapping[str, float],
+) -> tuple[dict[str, _File], dict[str, _File]]:
+    """Keep alone files and @serialTest tests on single-input containers."""
+    pool, solo = {}, {}
+    for name, tests in timed.items():
+        start = starts.get(name, START_SECONDS)
+        if name in alone:
+            shared, isolated = [], tests
+        elif marked := serial.get(name):
+            shared = [t for t in tests if t[0] not in marked]
+            isolated = [t for t in tests if t[0] in marked]
+        else:
+            shared, isolated = tests, []
+        if shared:
+            pool[name] = _File(name, shared, start, MIN_SHARD_SECONDS)
+        if isolated:
+            solo[name] = _File(name, isolated, start, SOLO_MIN_SHARD_SECONDS)
+    return pool, solo
 
 
 def _pack_by_env(
     pool: str,
-    items: dict[str, Tests],
-    starts: Mapping[str, float],
+    items: dict[str, _File],
     slots: int | None,
     unset_env: Mapping[str, tuple[str, ...]],
-    *,
-    min_shard: float = MIN_SHARD_SECONDS,
-) -> list[Shard]:
-    """Pack files in a pool while keeping files with different unset_env sets
-    in separate shards so each shard runs under one subprocess environment."""
-    by_env: dict[tuple[str, ...], dict[str, Tests]] = {}
-    for name, tests in items.items():
-        by_env.setdefault(unset_env.get(name, ()), {})[name] = tests
-    out: list[Shard] = []
-    for unset, group in by_env.items():
-        out.extend(
-            _pack_pool(pool, group, starts, slots, min_shard=min_shard, unset_env=unset)
-        )
-    return out
+) -> list[Shard | _Split]:
+    """Each shard runs under one subprocess environment."""
+    by_env: dict[tuple[str, ...], dict[str, _File]] = {}
+    for name, file in items.items():
+        by_env.setdefault(unset_env.get(name, ()), {})[name] = file
+    minimum = SOLO_MIN_SHARD_SECONDS if pool == "solo" else MIN_SHARD_SECONDS
+    return [
+        shard
+        for unset, group in by_env.items()
+        for shard in _pack_pool(pool, group, slots, min_shard=minimum, unset_env=unset)
+    ]
 
 
 def sharded(
@@ -889,37 +1080,13 @@ def sharded(
     solo_slots: int | None = 1,
     unset_env: Mapping[str, tuple[str, ...]] | None = None,
 ) -> list[Shard]:
-    """Cut tests into single-process shards across pools:
-    - 'solo': files in `alone` and tests marked @serialTest (isolated, max_inputs=1)
-    - 'pool': everything else (primary concurrent pool, @modal.concurrent)
-    """
-    starts_map = starts or {}
-    unset_map = unset_env or {}
-    alone_set = set(alone)
-    solo_items: dict[str, Tests] = {}
-    pool_items: dict[str, Tests] = {}
-    for name, tests in timed.items():
-        if name in alone_set:
-            solo_items[name] = tests
-            continue
-        ser = serial.get(name, set())
-        for nid, seconds in tests:
-            if nid in ser:
-                solo_items.setdefault(name, []).append((nid, seconds))
-            else:
-                pool_items.setdefault(name, []).append((nid, seconds))
-    planned = [
-        *_pack_by_env("pool", pool_items, starts_map, slots, unset_map),
-        *_pack_by_env(
-            "solo",
-            solo_items,
-            starts_map,
-            solo_slots,
-            unset_map,
-            min_shard=SOLO_MIN_SHARD_SECONDS,
-        ),
+    """Cut tests into single-process shards across concurrent and solo pools."""
+    pool, solo = _split_files(timed, alone, serial, starts or {})
+    planned: list[Shard | _Split] = [
+        *_pack_by_env("pool", pool, slots, unset_env or {}),
+        *_pack_by_env("solo", solo, solo_slots, unset_env or {}),
     ]
-    return sorted(planned, key=lambda shard: -shard.seconds)
+    return _expand(planned)
 
 
 def _pack_direct(
@@ -932,19 +1099,18 @@ def _pack_direct(
     targets, while staying isolated on SoloWorker in case of @serialTest or
     alone files."""
     unset_map = unset_env or {}
-    shards: list[Shard] = []
+    shards: list[Shard | _Split] = []
     for name, tests in items.items():
         shards.extend(
             _pack_pool(
                 "solo",
-                {name: tests},
-                {},
+                {name: _File(name, tests, START_SECONDS, SOLO_MIN_SHARD_SECONDS)},
                 slots,
                 min_shard=SOLO_MIN_SHARD_SECONDS,
                 unset_env=unset_map.get(name, ()),
             )
         )
-    return sorted(shards, key=lambda shard: -shard.seconds)
+    return _expand(shards)
 
 
 def gather(
@@ -1138,7 +1304,10 @@ def split_cap(
     return pool_cap, solo_cap
 
 
-def by_pool(shards: Shards) -> tuple[Shards, Shards]:
+Planned = TypeVar("Planned", bound=progress.Planned | _Split)
+
+
+def by_pool(shards: Sequence[Planned]) -> tuple[list[Planned], list[Planned]]:
     """The shards of the concurrent pool, and the solo ones."""
     solo = [shard for shard in shards if shard.pool == "solo"]
     return [shard for shard in shards if shard.pool != "solo"], solo
@@ -1154,17 +1323,22 @@ def shard_caps(
     return split_cap(len(pool), len(solo), pool_work, solo_work, cap, procs)
 
 
-def containers_needed(shards: Sequence[Shard], cap: int | None, procs: int) -> int:
-    """How many Modal containers these shards spin up at most across pools: one
-    for every procs shards of the concurrent pool and one for each solo shard,
-    within cap."""
+def containers_needed(
+    shards: Sequence[Shard | _Split], cap: int | None, procs: int
+) -> int:
+    """One container per procs shared shards and one per solo shard, within cap."""
     pool, solo = by_pool(shards)
-    need = math.ceil(len(pool) / max(procs, 1)) + len(solo)
+    pool_n = sum(s.parts if isinstance(s, _Split) else 1 for s in pool)
+    solo_n = sum(s.parts if isinstance(s, _Split) else 1 for s in solo)
+    need = math.ceil(pool_n / max(procs, 1)) + solo_n
     return need if cap is None else min(need, cap)
 
 
 def priced(
-    shards: list[Shard], rate: Decimal, procs: int = 1, cap: int | None = None
+    shards: Sequence[Shard | _Split],
+    rate: Decimal,
+    procs: int = 1,
+    cap: int | None = None,
 ) -> Decimal:
     """About what the shards cost in dollars, accounting for concurrent slots per
     container and each container's HANDOVER_SECONDS scaledown."""
@@ -1218,80 +1392,331 @@ def _log_plan(shards: list[Shard], cap: int | None, procs: int, rate: Decimal) -
     log.debug("plan: %s", dim(" • ").join(parts))
 
 
+# A short prefix of real tests is useful only when the file can repay the
+# extra process startup. Leave direct, isolated and per-test subprocesses alone.
+MIN_COLD_TESTS = 2048
+SAMPLE_SIZE = 128
+SAMPLE_SECONDS = 10.0
+SAMPLE_DEADLINE = 45.0  # minimum fallback when progress is missing
+
+
+def _sample(ids: list[str], size: int, slots: int) -> list[list[str]]:
+    """Stratify by test class, then mix classes across processes."""
+    classes: dict[str, list[str]] = {}
+    for nid in ids:
+        classes.setdefault(worker.identity(nid)[1], []).append(nid)
+    rng = random.Random(0)
+    chosen = []
+    seen = 0
+    for cases in classes.values():
+        seen += len(cases)
+        quota = round(size * seen / len(ids)) - len(chosen)
+        chosen.extend(rng.sample(cases, quota))
+    rng.shuffle(chosen)
+    return [chosen[i::slots] for i in range(slots)]
+
+
+@dataclass
+class Sampling:
+    """Only the unsent suffix can change. A shard keeps its number once sent."""
+
+    procs: int
+    rate: Decimal
+    shards: list[Shard] = field(default_factory=list)
+    sent: int = 0
+    samples: dict[str, list[int]] = field(default_factory=dict)
+    pending: dict[str, _File] = field(default_factory=dict)
+    unknown: dict[str, set[str]] = field(default_factory=dict)
+    guesses: dict[str, float] = field(default_factory=dict)
+    unset: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    seconds: dict[int, list[float]] = field(default_factory=dict)
+    finished: set[int] = field(default_factory=set)
+    deadline: float | None = None
+    timeout: float = SAMPLE_DEADLINE
+    staged: bool = False
+
+    def prepare(
+        self,
+        shards: list[Shard],
+        pool: dict[str, _File],
+        cold: dict[str, list[str]],
+        unset: Mapping[str, tuple[str, ...]],
+    ) -> None:
+        eligible = {}
+        for name in sorted(cold, key=lambda n: -len(cold[n])):
+            file = pool.get(name)
+            if file is None or len(cold[name]) < max(
+                MIN_COLD_TESTS, len(file.tests) / 2
+            ):
+                continue
+            # A second selection of the same file can run with different defaults.
+            parts = [
+                s
+                for s in shards
+                if s.pool == "pool"
+                and name in s.tests
+                and s.unset_env == unset.get(name, ())
+            ]
+            if any(len(s.tests) != 1 for s in parts) or sum(
+                s.size for s in parts
+            ) != len(file.tests):
+                continue
+            if len(parts) >= 2:
+                eligible[name] = len(parts)
+        # Reserve at least two independent processes per file. Share extra
+        # slots among large files rather than spending the entire sample on one.
+        slots = dict.fromkeys(list(eligible)[: SAMPLE_SIZE // 20], 2)
+        while sum(slots.values()) < SAMPLE_SIZE // 10:
+            more = [n for n in slots if slots[n] < eligible[n]]
+            if not more:
+                break
+            slots[max(more, key=lambda n: eligible[n] / slots[n])] += 1
+        budget = SAMPLE_SIZE
+        for name, width in slots.items():
+            file, ids = pool[name], cold[name]
+            self.timeout = max(self.timeout, file.start + 2 * SAMPLE_SECONDS)
+            size = min(
+                width * 12, budget * width // (sum(slots.values()) - len(self.shards))
+            )
+            groups = _sample(ids, size, width)
+            budget -= size
+            chosen = {nid for group in groups for nid in group}
+            rest = [(nid, s) for nid, s in file.tests if nid not in chosen]
+            self.pending[name] = _File(name, rest, file.start, MIN_SHARD_SECONDS)
+            self.unknown[name] = set(ids) - chosen
+            self.guesses[name] = next(s for nid, s in rest if nid in self.unknown[name])
+            self.unset[name] = unset.get(name, ())
+            self.samples[name] = []
+            for group in groups:
+                self.shards.append(
+                    Shard(file.start, {name: group}, "pool", self.unset[name])
+                )
+                self.samples[name].append(len(self.shards))
+        if not self.pending:
+            return
+        log.debug(
+            "sampling %s across %d processes before sizing the remaining work",
+            count(SAMPLE_SIZE - budget, "test"),
+            len(self.shards),
+        )
+        self.shards.extend(
+            s
+            for s in shards
+            if s.pool != "pool"
+            or not any(
+                name in self.pending and s.unset_env == self.unset[name]
+                for name in s.tests
+            )
+        )
+        self.sent = len(self.shards)
+        self.shards.extend(
+            _expand(_pack_by_env("pool", self.pending, None, self.unset))
+        )
+
+    def ready(self, now: float, began: float) -> bool:
+        """Recheck as workers report. Never wait indefinitely for a straggler."""
+        total = sum(map(len, self.samples.values()))
+        if len(self.finished) == total or now - began >= self.timeout:
+            return True
+        if self.deadline is None and all(
+            sum(bool(self.seconds.get(n)) for n in numbers) > len(numbers) / 2
+            for numbers in self.samples.values()
+        ):
+            self.deadline = now + SAMPLE_SECONDS
+        if self.deadline is not None and now >= self.deadline:
+            return True
+        return not self.staged and all(
+            n in self.finished or sum(self.seconds.get(n, ())) >= SAMPLE_SECONDS
+            for numbers in self.samples.values()
+            for n in numbers
+        )
+
+    def advance(self, now: float, began: float, concurrent: float = 0.0) -> None:
+        """Refit the outstanding work and release it, keeping late samples useful."""
+        files = {}
+        for name, file in self.pending.items():
+            numbers = self.samples[name]
+            # Exclude the process's first case (often CUDA initialization).
+            # Charge even unstarted cases to the denominator. One slow process
+            # alone shouldn't multiply the budget of the entire selection.
+            sizes = [self.shards[n - 1].size - 1 for n in numbers]
+            observations = [self.seconds.get(n, []) for n in numbers]
+            spent = [min(SAMPLE_SECONDS, sum(row)) for row in observations]
+            estimate = sum(spent) / sum(sizes)
+            cold = self.unknown[name]
+            guess = self.guesses[name]
+            # Rare first-use costs can dominate sums even on very fast files.
+            busy = sum(statistics.median(row) > guess for row in observations if row)
+            log.debug(
+                "sample %s: %.3f s/test vs %.3f s, %d/%d processes over estimate",
+                name,
+                estimate,
+                guess,
+                busy,
+                len(numbers),
+            )
+            if estimate > 2 * guess and busy > len(numbers) / 2:
+                tests = [(nid, estimate if nid in cold else s) for nid, s in file.tests]
+                file = _File(name, tests, file.start, MIN_SHARD_SECONDS)
+            files[name] = file
+
+        def pack(cap: int | None) -> list[Shard | _Split]:
+            slots = cap * self.procs if cap else None
+            return _pack_by_env("pool", files, slots, self.unset)
+
+        work = sum(file.body for file in files.values())
+        tail, cap = _auto_plan(pack, work, 0.0, self.procs, self.rate, concurrent)
+        self.shards[self.sent :] = tail
+        batch = tail
+        # Let a late sample revise the second half while the first starts up.
+        total = sum(map(len, self.samples.values()))
+        if (
+            not self.staged
+            and len(self.finished) < total
+            and now - began < self.timeout
+            and len(tail) >= 2 * self.procs
+            and self.seconds
+        ):
+            self.staged = True
+            self.deadline = now + SAMPLE_SECONDS
+            batch = tail[: len(tail) // 2]
+            sent = {nid for shard in batch for nid in shard.nodeids()}
+            pending = {}
+            for name, original in self.pending.items():
+                left = [(nid, s) for nid, s in original.tests if nid not in sent]
+                if left:
+                    pending[name] = _File(name, left, original.start, MIN_SHARD_SECONDS)
+            self.pending = pending
+        else:
+            self.pending = {}
+        self.sent += len(batch)
+        log.debug(
+            "after sampling, sending %s in %s on up to %s",
+            count(sum(s.size for s in batch), "test"),
+            count(len(batch), "shard"),
+            count(containers_needed(batch, cap, self.procs), "container"),
+        )
+
+
 def plan(
     found: Found,
     resources: Resources,
     procs: int,
-    cap: int | None,
-    prefetched: Prefetched,
+    max_containers: int | None,
+    timings: RunTimes,
     direct: Mapping[str, list[str]],
     *,
+    rate: Decimal,
+    extra_shards: Sequence[Shard] = (),
     unset_env: Mapping[str, tuple[str, ...]] | None = None,
-    slow: bool = False,
-) -> list[Shard]:
+    sampling: Sampling | None = None,
+) -> tuple[list[Shard], int | None]:
     """Plan single-process shards across the concurrent and solo pools
-    using CI times and each file's measured collection time."""
+    using Modal timings and each file's measured collection time."""
+    cap = container_cap(max_containers)
+    if not found.kept and not direct:
+        return sorted(extra_shards, key=lambda s: -s.seconds), cap
     if found.kept:
         at_once(resources)
     all_tests = {**found.kept, **direct}
-    estimates = timed(
-        all_tests,
-        resources,
-        prefetched,
-        subproc=found.subproc,
-        starts=found.starts,
-        slow=slow,
-    )
+    cold: dict[str, list[str]] = {}
+    estimates = timed(all_tests, timings, found, cold if sampling else None)
     collected_est = {name: estimates[name] for name in found.kept}
     direct_est = {name: estimates[name] for name in direct}
-    pool_cap = solo_cap = cap
-    if cap is not None and procs > 1:
-        # Split total cap proportionally across pool and solo using estimated work
-        # before sharding so neither pool over-splits for containers it won't get
-        pool_work = 0.0
-        solo_work = sum(s for tests in direct_est.values() for _, s in tests)
-        pool_files = 0
-        solo_files = len(direct_est)
-        for name, tests in collected_est.items():
-            if name in found.alone:
-                solo_work += sum(s for _, s in tests)
-                solo_files += 1
-            else:
-                ser = found.serial.get(name, set())
-                pw = sum(s for nid, s in tests if nid not in ser)
-                sw = sum(s for nid, s in tests if nid in ser)
-                if pw > 0 or len(tests) > len(ser):
-                    pool_work += pw
-                    pool_files += 1
-                if sw > 0 or any(nid in ser for nid, _ in tests):
-                    solo_work += sw
-                    solo_files += 1
-        # A pool without a file has no work either
-        est_pool_n = max(pool_files, math.ceil(pool_work / MIN_SHARD_SECONDS))
-        est_solo_n = max(solo_files, math.ceil(solo_work / SOLO_MIN_SHARD_SECONDS))
-        pool_need = math.ceil(est_pool_n / procs)
-        if pool_need + est_solo_n <= cap:
-            # Cap does not bind: give each pool all spare headroom up to cap so
-            # rough pre-sharding estimates never pinch natural 1-wave splits
-            pool_cap = max(1, cap - est_solo_n) if est_pool_n else 0
-            solo_cap = max(1, cap - pool_need) if est_solo_n else 0
-        else:
-            pool_cap, solo_cap = split_cap(
-                est_pool_n, est_solo_n, pool_work, solo_work, cap, procs
-            )
-    pool_slots = None if pool_cap is None else max(pool_cap, 1) * procs
-    solo_slots = None if solo_cap is None else max(solo_cap, 1)
-    collected_shards = sharded(
-        collected_est,
-        found.alone,
-        found.serial,
-        pool_slots,
-        starts=found.starts,
-        solo_slots=solo_slots,
-        unset_env=unset_env,
+    pool, solo = _split_files(collected_est, found.alone, found.serial, found.starts)
+    pool_work = sum(file.body for file in pool.values())
+    solo_work = sum(s for tests in direct_est.values() for _, s in tests)
+    solo_work += sum(file.body for file in solo.values())
+    est_pool_n = max(len(pool), math.ceil(pool_work / MIN_SHARD_SECONDS))
+    est_solo_n = max(
+        len(solo) + len(direct), math.ceil(solo_work / SOLO_MIN_SHARD_SECONDS)
     )
-    direct_shards = _pack_direct(direct_est, solo_slots, unset_env=unset_env)
-    return sorted([*collected_shards, *direct_shards], key=lambda s: -s.seconds)
+    pool_need = math.ceil(est_pool_n / procs)
+
+    def pack(cap: int | None) -> list[Shard | _Split]:
+        pool_cap = solo_cap = cap
+        if cap is not None and procs > 1:
+            # Split total cap proportionally across pool and solo using estimated work
+            # before sharding so neither pool over-splits for containers it won't get
+            if pool_need + est_solo_n <= cap:
+                # Cap does not bind: give each pool all spare headroom up to cap so
+                # rough pre-sharding estimates never pinch natural 1-wave splits
+                pool_cap = max(1, cap - est_solo_n) if est_pool_n else 0
+                solo_cap = max(1, cap - pool_need) if est_solo_n else 0
+            else:
+                pool_cap, solo_cap = split_cap(
+                    est_pool_n, est_solo_n, pool_work, solo_work, cap, procs
+                )
+        pool_slots = None if pool_cap is None else max(pool_cap, 1) * procs
+        solo_slots = None if solo_cap is None else max(solo_cap, 1)
+        return [
+            *_pack_by_env("pool", pool, pool_slots, unset_env or {}),
+            *_pack_by_env("solo", solo, solo_slots, unset_env or {}),
+            *_pack_direct(direct_est, solo_slots, unset_env=unset_env),
+            *extra_shards,
+        ]
+
+    if max_containers is not None:
+        return _expand(pack(cap)), cap
+    shards, cap = _auto_plan(pack, pool_work, solo_work, procs, rate)
+    if sampling:
+        sampling.prepare(shards, pool, cold, unset_env or {})
+    return shards, cap
+
+
+def _auto_plan(
+    pack: Callable[[int | None], list[Shard | _Split]],
+    pool_work: float,
+    solo_work: float,
+    procs: int,
+    rate: Decimal,
+    concurrent: float = 0.0,
+) -> tuple[list[Shard], int | None]:
+    """Choose the cheapest one-wave plan within the estimated time budget."""
+    cap = None
+    best = _expand(pack(None))
+    width = containers_needed(best, None, procs)
+    price = priced(best, rate, procs)
+    seconds = wall_seconds(best, None, procs)
+    # More parallelism can't help if an already dispatched shard finishes later.
+    deadline = max(concurrent, seconds + seconds * MAX_SLOWDOWN_PERCENT / 100)
+    # Minimum containers to finish by the deadline even without startup.
+    # wall_seconds rounds to the nearest second.
+    minimum = math.ceil(pool_work / (procs * (deadline + 0.5)))
+    minimum += math.ceil(solo_work / (deadline + 0.5))
+    score = price, seconds, width
+    for target in range(1, width):
+        layout = pack(target)
+        # Packing splits the target by work. Short isolated tests can require
+        # more containers than their share, so size one wave from the layout.
+        need = containers_needed(layout, None, procs)
+        if need < minimum or need >= width:
+            continue
+        # Price the file splits before packing individual tests. Recheck close
+        # calls since splitting changes the order of floating-point additions.
+        estimate = priced(layout, rate, procs)
+        if estimate > score[0] and not math.isclose(estimate, score[0]):
+            continue
+        candidate = _expand(layout)
+        wall = wall_seconds(candidate, None, procs)
+        if wall > deadline:
+            continue
+        cost = priced(candidate, rate, procs)
+        if cost < price and (cost, wall, need) < score:
+            best, cap, score = candidate, need, (cost, wall, need)
+    if cap is not None:
+        log.debug(
+            "automatic cap %d (from %d containers, %d to %d s, $%.3f to $%.3f)",
+            cap,
+            width,
+            seconds,
+            score[1],
+            price,
+            score[0],
+        )
+    elif width > 1:
+        log.debug("keeping uncapped plan at %d containers", width)
+    return best, cap
 
 
 def _set_max_containers(method: Any, limit: int) -> None:
@@ -1306,26 +1731,40 @@ def run(
     fleet: Fleet,
     told: dict[str, Any],
     state: progress.Running,
+    sampling: Sampling | None = None,
 ) -> Iterator[worker.Ran | Exception]:
-    """Dispatch shards across their Modal pools (concurrent pool and solo pool),
-    yielding completed shards as they finish."""
-    # The calls of each pool, apart by the variables their shards run without
-    grouped: dict[tuple[str, tuple[str, ...]], list[tuple[Any, ...]]] = {}
+    """Dispatch shards across their Modal pools and yield results as they arrive."""
     with modal.Queue.ephemeral() as said:
-        for number, shard in enumerate(state.shards, 1):
-            solo = shard.pool == "solo" and fleet.pool is not fleet.collector
-            group = "solo" if solo else "pool", shard.unset_env
-            grouped.setdefault(group, []).append((number, shard.tests, said.object_id))
+
+        def group_calls(
+            first: int, end: int
+        ) -> dict[tuple[str, tuple[str, ...]], list[tuple[Any, ...]]]:
+            grouped: dict[tuple[str, tuple[str, ...]], list[tuple[Any, ...]]] = {}
+            for number, shard in enumerate(state.shards[first:end], first + 1):
+                solo = shard.pool == "solo" and fleet.pool is not fleet.collector
+                group = "solo" if solo else "pool", shard.unset_env
+                grouped.setdefault(group, []).append(
+                    (number, shard.tests, said.object_id)
+                )
+            return grouped
+
+        pilots = sum(map(len, sampling.samples.values())) if sampling else 0
+        if sampling:
+            state.released = sampling.sent
+        grouped = group_calls(pilots, sampling.sent if sampling else len(state.shards))
         methods: dict[str, Any] = {}
-        if any(pool == "pool" for pool, _ in grouped):
+        if pilots or any(pool == "pool" for pool, _ in grouped):
             methods["pool"] = fleet.pool().run
         if any(pool == "solo" for pool, _ in grouped):
             methods["solo"] = fleet.collector().run
         cap = state.max_containers or None
-        if cap is not None and len(methods) == 2:
-            caps = shard_caps(state.shards, cap, state.procs)
+        if cap is not None:
+            # An automatic cap is only known after the fleet has collected.
+            caps: tuple[int | None, ...] = (cap,)
+            if len(methods) == 2:
+                caps = shard_caps(state.shards, cap, state.procs)
             for method, share in zip(methods.values(), caps):
-                if share and share < cap:
+                if share and share != fleet.cap:
                     _set_max_containers(method, share)
 
         def ask() -> None:
@@ -1335,67 +1774,127 @@ def run(
             )
             state.meter.told(total, "running")
             for word in said.get_many(QUEUE_ITEMS, block=False):
-                state.report(*word)
+                state.report(*word[:5])
+                if len(word) == 6:
+                    done.put((word[0], word[5]))
 
-        def results(pool: str, unset: tuple[str, ...]) -> Iterator[Any]:
+        def results(
+            pool: str,
+            unset: tuple[str, ...],
+            calls: list[tuple[Any, ...]],
+            sample: bool = False,
+        ) -> Iterator[Any]:
             """A group's shards, as they come back."""
             kwargs = dict(told)
-            # Solo containers run 1 shard at a time (full GPU memory); pool
-            # containers share the GPU across state.procs concurrent shards
             if pool == "pool" and state.procs > 1:
                 kwargs["slots"] = state.procs
             if unset:
                 kwargs["unset_env"] = list(unset)
+            if sample:
+                kwargs["sample"] = True
             options = {"kwargs": kwargs, "return_exceptions": True}
-            calls = grouped[pool, unset]
-            return methods[pool].starmap(calls, order_outputs=False, **options)
+            yield from methods[pool].starmap(calls, order_outputs=False, **options)
 
+        done: stdlib_queue.Queue[
+            worker.Ran | BaseException | tuple[int, list[float]] | None
+        ] = stdlib_queue.Queue()
         with progress.shown(state, ask):
             # Under cap == 1 with both pools, one after the other
-            if len(grouped) == 1 or (cap == 1 and len(methods) == 2):
-                for group in grouped:
-                    for item in results(*group):
+            if not sampling and (len(grouped) == 1 or (cap == 1 and len(methods) == 2)):
+                for group, calls in grouped.items():
+                    for item in results(*group, calls):
                         state.back.append(item)
                         yield item
                 return
-            done: stdlib_queue.Queue[worker.Ran | BaseException | None] = (
-                stdlib_queue.Queue()
-            )
 
-            def pump(pool: str, unset: tuple[str, ...]) -> None:
+            def pump(items: Iterator[Any]) -> None:
                 try:
-                    for item in results(pool, unset):
+                    for item in items:
                         done.put(item)
                 except BaseException as error:
                     done.put(error)
                 finally:
                     done.put(None)
 
-            threads = [
-                threading.Thread(target=pump, args=group, daemon=True)
-                for group in grouped
-            ]
-            for thread in threads:
+            threads = []
+            remaining = 0
+
+            def submit(items: Iterator[Any]) -> None:
+                nonlocal remaining
+                thread = threading.Thread(target=pump, args=(items,), daemon=True)
+                threads.append(thread)
+                remaining += 1
                 thread.start()
-            remaining = len(threads)
-            while remaining:
-                item = done.get()
+
+            for group, calls in group_calls(0, pilots).items():
+                submit(results(*group, calls, sample=True))
+            for group, calls in grouped.items():
+                submit(results(*group, calls))
+            while remaining or (sampling and sampling.pending):
+                waiting = sampling and sampling.pending
+                now = time.monotonic()
+                if (
+                    sampling
+                    and waiting
+                    and (not remaining or sampling.ready(now, state.began))
+                ):
+                    first = sampling.sent
+                    back = state.returned()
+                    active = state.started
+                    concurrent = max(
+                        (
+                            state.shards[n - 1].seconds
+                            - (now - active[n].since if n in active else 0)
+                            for n in range(pilots + 1, first + 1)
+                            if n not in back
+                        ),
+                        default=0.0,
+                    )
+                    sampling.advance(now, state.began, concurrent)
+                    state.resize()
+                    state.released = sampling.sent
+                    for group, calls in group_calls(first, sampling.sent).items():
+                        submit(results(*group, calls))
+                    continue
+                try:
+                    item = done.get(timeout=1 if waiting else None)
+                except stdlib_queue.Empty:
+                    continue
                 if item is None:
                     remaining -= 1
                     continue
+                if isinstance(item, tuple):
+                    number, elapsed = item
+                    if sampling and elapsed and number not in sampling.finished:
+                        sampling.seconds[number] = elapsed
+                    continue
                 if isinstance(item, BaseException) and not isinstance(item, Exception):
                     raise item
+                if (
+                    sampling
+                    and not isinstance(item, Exception)
+                    and item["shard"] <= pilots
+                ):
+                    number = item["shard"]
+                    sampling.finished.add(number)
+                    sampling.seconds[number] = (
+                        item.get("sample_seconds", []) if item["code"] == 0 else []
+                    )
                 state.back.append(item)
                 yield item
             for thread in threads:
                 thread.join()
 
 
-def outcomes(reports: dict[str, str], sent: list[str]) -> dict[str, tuple[str, str]]:
+def outcomes(
+    reports: dict[str, str], sent: list[str], durations: dict[str, int] | None = None
+) -> dict[str, tuple[str, str]]:
     """Each test sent to a shard, with its outcome and what its last failing run
     said, from torchci's reports: the outcome of its last run, flaky if that one
     passed after one that failed, and not_run without any."""
     keys = {worker.identity(nodeid): nodeid for nodeid in sent}
+    elapsed = {}
+    unique = len(keys) == len(sent)
     runs: dict[str, list[tuple[int, int, str, str]]] = {}
     for report in reports.values():
         for line in report.split("\n"):  # splitlines also breaks inside strings
@@ -1408,6 +1907,12 @@ def outcomes(reports: dict[str, str], sent: list[str]) -> dict[str, tuple[str, s
                 when = run["started_at"], run["rerun_number"]
                 attempt = *when, run["outcome"], run["outcome_summary"]
                 runs.setdefault(keys[key], []).append(attempt)
+                if durations is not None and unique:
+                    end = run.get("ended_at")
+                    start, rerun = when
+                    if type(end) is int and type(start) is int and rerun == 0:
+                        if 0 <= end - start <= times.MAX_MS:
+                            elapsed[keys[key]] = max(1, end - start)
     verdicts = {}
     for nodeid in sent:
         attempts = sorted(runs.get(nodeid, []))
@@ -1422,6 +1927,13 @@ def outcomes(reports: dict[str, str], sent: list[str]) -> dict[str, tuple[str, s
             outcome = "flaky"
         said = failures[-1] if failures else effective[-1][3] if effective else ""
         verdicts[nodeid] = outcome, said
+        if (
+            durations is not None
+            and outcome in ("passed", "skipped")
+            and len(attempts) == 1
+        ):
+            if nodeid in elapsed:
+                durations[nodeid] = elapsed[nodeid]
     return verdicts
 
 
@@ -1486,6 +1998,8 @@ def execute(
     max_containers: int = 0,
     procs: int = 1,
     slow: bool = False,
+    timings: RunTimes | None = None,
+    sampling: Sampling | None = None,
 ) -> int:
     """Run the shards, logging each failure as its shard finishes, with every shard's
     output and reports kept in the directory. Write the run's document to stdout,
@@ -1501,7 +2015,7 @@ def execute(
     shard_failures: dict[int, dict[str, Any]] = {}
     stopped: KeyboardInterrupt | None = None
     try:
-        for ran in run(workers, told, state):
+        for ran in run(workers, told, state, sampling):
             if isinstance(ran, Exception):  # which doesn't say whose shard it was
                 log.error("Modal lost a shard: %r", ran)
                 continue
@@ -1519,7 +2033,9 @@ def execute(
             output.write_bytes(raw_output)
             for name, report in ran["reports"].items():
                 (directory / "reports" / name).write_text(report)
-            found = outcomes(ran["reports"], shards[number - 1].nodeids())
+            shard = shards[number - 1]
+            durations: dict[str, int] = {}
+            found = outcomes(ran["reports"], shard.nodeids(), durations)
             for nodeid, (outcome, said) in found.items():
                 if outcome in FAILED:
                     # The run's first failure rings the bell: you may be elsewhere
@@ -1535,6 +2051,8 @@ def execute(
                 worker.SLOW_GIVE_UP_SECONDS if slow else worker.GIVE_UP_SECONDS
             ) // 60
             how = f"stopped after {limit} min" if code is None else f"exited {code}"
+            if timings and code == 0 and not missing and not shard_failed:
+                timings.record(shard, durations, found)
             if missing:
                 lost = number, how, count(missing, "test"), output
                 log.error("shard %d %s: %s didn't run, see %s", *lost)
@@ -1636,7 +2154,8 @@ def _print_list(
     ]
     longest = wall_seconds(shards, cap, procs)
     cost = float(round(priced(shards, rate, procs, cap), 2))
-    estimate = {"seconds": longest, "cost_usd": cost}
+    containers = containers_needed(shards, cap, procs)
+    estimate = {"seconds": longest, "cost_usd": cost, "containers": containers}
     places = {"not_collected": failed, "modal": address}
     total = sum(shard.size for shard in shards)
     print_result(meter, code, total, {"estimate": estimate, "shards": listed, **places})
@@ -1682,7 +2201,9 @@ def run_tests(
             count(n_direct, "test"),
             count(len(direct), "file"),
         )
-    procs = at_once(resources, quiet=True)
+    procs = at_once(resources, quiet=True) if to_collect else 1
+    threads = max(resources.cpu // procs, THREADS)
+    timings = _timings(resources, procs, threads, env, _sources(commit, names.keys()))
     cap = container_cap(max_containers)
     with contextlib.ExitStack() as stack:
 
@@ -1691,6 +2212,7 @@ def run_tests(
             return stack.enter_context(started)
 
         workers: Fleet | None = None
+        sampling = None
         if not to_collect:
             # Fast path: every target is a fully qualified test, so skip collection
             # completely (and skip booting Modal altogether for --list)
@@ -1698,38 +2220,13 @@ def run_tests(
             needs_times = listing or any(
                 len(ids) > DIRECT_NOSPLIT for ids in direct.values()
             )
-            estimates = (
-                timed(direct, resources, slow=slow)
-                if needs_times
-                else {
-                    name: [(nid, SLOWDOWN * GUESS_SECONDS) for nid in ids]
-                    for name, ids in direct.items()
-                }
-            )
+            if needs_times:
+                _prefetch(timings)(5)
+            estimates = timed(direct, timings, Found())
             shards = _pack_direct(estimates, cap, unset_env=unset_env)
-            procs, failed, code = 1, [], 0
+            failed, code = [], 0
         else:
-            # Query ClickHouse test times on a daemon thread in parallel with
-            # container boot and collection so early exit never blocks on it
-            prefetched = Prefetched()
-            device = GPUS[gpu_name(resources.gpu)].device_name if resources.gpu else ""
-            gpus = gpu_count(resources.gpu)
-
-            def _prefetch() -> None:
-                try:
-                    prefetch_files = {
-                        f"test/{name}.py": PREFETCH_TESTS_PER_FILE
-                        for name in to_collect
-                    } | {f"test/{name}.py": len(ids) for name, ids in direct.items()}
-                    prefetched.data = times.fetch(
-                        prefetch_files, device, gpus, slow=slow
-                    )
-                finally:
-                    prefetched.done.set()
-
-            threading.Thread(
-                target=_prefetch, name="ramjet-prefetch", daemon=True
-            ).start()
+            finish = _prefetch(timings)
             workers = boot(procs, cap)
             meter = progress.Meter(resources.gpu, rate, built)
             # Single-batch collection runs on the main pool so the warm container
@@ -1739,6 +2236,8 @@ def run_tests(
             found = gather(
                 collectors, resources, to_collect, pytest_args, meter, unset_env
             )
+            finish(0.25)
+            timings.subproc.update(found.subproc)
             failed = list(found.failed)
             extra_shards: list[Shard] = []
             if extra:
@@ -1762,14 +2261,8 @@ def run_tests(
                     if rest := [nid for nid in ids if nid not in seen]:
                         left[name] = rest
                 if left:
-                    seconds = timed(
-                        left,
-                        resources,
-                        prefetched,
-                        subproc=extra_found.subproc,
-                        starts=extra_found.starts,
-                        slow=slow,
-                    )
+                    timings.subproc.update(extra_found.subproc)
+                    seconds = timed(left, timings, extra_found)
                     collected = {n: seconds[n] for n in left if n in extra_found.kept}
                     named = {n: seconds[n] for n in left if n in extra_direct}
                     extra_shards = [
@@ -1785,19 +2278,20 @@ def run_tests(
                         *_pack_direct(named, cap, unset_env=no_defaults),
                     ]
             code = 1 if failed else 0
-            shards = []
-            if found.kept or direct:
-                shards = plan(
-                    found,
-                    resources,
-                    procs,
-                    cap,
-                    prefetched,
-                    direct,
-                    unset_env=unset_env,
-                    slow=slow,
-                )
-            shards = sorted([*shards, *extra_shards], key=lambda shard: -shard.seconds)
+            if max_containers is None and not listing:
+                sampling = Sampling(procs, rate)
+            shards, cap = plan(
+                found,
+                resources,
+                procs,
+                max_containers,
+                timings,
+                direct,
+                rate=rate,
+                extra_shards=extra_shards,
+                unset_env=unset_env,
+                sampling=sampling,
+            )
         if shards:
             _log_plan(shards, cap, procs, rate)
         address = workers.address if workers is not None else None
@@ -1812,11 +2306,22 @@ def run_tests(
             if cap is not None:
                 cap = min(cap, len(shards))
             workers = boot(1, cap)
+        if sampling and sampling.pending:
+            # Each release is already sized for one wave. Don't pin Modal's
+            # autoscaler to the provisional estimate while that width changes.
+            shards, cap = sampling.shards, None
+        else:
+            sampling = None
         directory = ramjet_dir / time.strftime("test-%Y%m%d-%H%M%S")
-        # Single-process per Modal call; Modal handles concurrency via max_inputs
-        threads = max(resources.cpu // procs, THREADS)
         told = {"args": pytest_args, "threads": threads}
-        return execute(
+        maintenance = threading.Thread(
+            target=timing_store.maintain,
+            args=(timings.profile,),
+            name="ramjet-maintenance",
+            daemon=True,
+        )
+        maintenance.start()
+        result = execute(
             workers,
             shards,
             told,
@@ -1827,4 +2332,9 @@ def run_tests(
             max_containers=cap or 0,
             procs=procs,
             slow=slow,
+            timings=timings,
+            sampling=sampling,
         )
+    timings.save()
+    maintenance.join(timeout=0.25)
+    return result

@@ -108,7 +108,11 @@ class Collected(TypedDict):
     subproc: bool  # whether run_test.py runs each test via --subprocess
 
 
-class Ran(TypedDict):
+class _SampleResult(TypedDict, total=False):
+    sample_seconds: list[float]
+
+
+class Ran(_SampleResult):
     shard: int  # the number test.py gave it
     code: int | None  # run_test.py's exit code; None if GIVE_UP_SECONDS ended it
     reports: dict[str, str]  # torchci's reports by file name: a JSON line per test run
@@ -124,6 +128,7 @@ Test = tuple[str, str, str]  # as torchci identifies it: file, suite and case na
 # How far a shard is: how many tests of each of its files have ended, and the files
 # currently running, each with the test it runs or ran last, if it has had one
 Said = tuple[dict[str, int], dict[str, Test | None]]
+Active = tuple[Path, dict[str, Any], Test]
 
 
 def identity(nodeid: str) -> Test:
@@ -146,6 +151,57 @@ def identity(nodeid: str) -> Test:
 
 
 @dataclass
+class Sample:
+    """First-attempt test body time, excluding the first case's device warmup."""
+
+    sent: Counter[Test]
+    first: tuple[int, Test] | None = None
+    elapsed: dict[Test, int | None] = field(default_factory=dict)
+
+    def record(self, test: Test, run: dict[str, Any]) -> None:
+        if not self.sent[test]:
+            return
+        start, end = run.get("started_at"), run.get("ended_at")
+        if type(start) is int and (self.first is None or start < self.first[0]):
+            self.first = start, test
+        if (
+            self.sent[test] == 1
+            and test not in self.elapsed
+            and run.get("rerun_number") == 0
+            and run.get("outcome") in ("passed", "skipped", "xfailed")
+            and type(start) is int
+            and type(end) is int
+            and 0 <= end - start <= SLOW_TEST_TIMEOUT_SECONDS * 1000
+        ):
+            self.elapsed[test] = end - start
+        else:
+            self.elapsed[test] = None
+
+    def seconds(self, active: Active | None = None) -> list[float]:
+        if self.first is None:
+            return []
+        start, first = self.first
+        seconds = [
+            ms / 1000
+            for test, ms in self.elapsed.items()
+            if ms is not None and test != first
+        ]
+        if active:
+            _, flight, test = active
+            since = flight.get("started_at")
+            now = time.time()
+            if (
+                self.sent[test] == 1
+                and test not in self.elapsed
+                and flight.get("rerun_number") == 0
+                and (type(since) is int or type(since) is float)
+                and start / 1000 <= since <= now
+            ):
+                seconds.append(now - since)
+        return seconds
+
+
+@dataclass
 class Watch:
     """How far a shard is, read from what run_test.py and its test processes write
     as they run."""
@@ -157,7 +213,8 @@ class Watch:
     ended: set[Test] = field(default_factory=set)
     running: dict[str, Test | None] = field(default_factory=dict)
     # The test in flight at the last look: see active_inflight
-    active: tuple[Path, dict[str, Any], Test] | None = None
+    active: Active | None = None
+    sample: Sample | None = None
 
     def fresh(self, path: Path) -> list[bytes]:
         """The lines a file has gained since the last look."""
@@ -170,7 +227,7 @@ class Watch:
             return []
         return lines
 
-    def active_inflight(self) -> tuple[Path, dict[str, Any], Test] | None:
+    def active_inflight(self) -> Active | None:
         """The live report_inflight entry for a test currently running in this shard."""
         best: tuple[float, Path, dict[str, Any], Test] | None = None
         for path in Path(ROOT).glob(IN_FLIGHT):
@@ -201,7 +258,10 @@ class Watch:
                 with contextlib.suppress(ValueError, KeyError):  # torn, or no run
                     run = json.loads(line)
                     if run["type"] == "run":
-                        self.ended.add((run["file"], run["suite"], run["case_name"]))
+                        test = run["file"], run["suite"], run["case_name"]
+                        self.ended.add(test)
+                        if self.sample is not None:
+                            self.sample.record(test, run)
         for line in self.fresh(self.output):
             if printed := PROCESS.match(line):
                 name = printed[2].decode(errors="replace")
@@ -830,6 +890,7 @@ class Worker:
         args: list[str],
         slots: int = 1,
         unset_env: Sequence[str] = (),
+        sample: bool = False,
     ) -> Ran:
         """Run a single-process shard: some tests, by node id, of some of
         run_test.py's test files, with so many threads, a failure retried in a new
@@ -837,7 +898,8 @@ class Worker:
         runs `slots` > 1 shards concurrently in one container, sets
         NUM_PARALLEL_PROCS so PyTorch's common_utils caps per-process CUDA memory as
         CI does. As the shard starts, and then every TELL_SECONDS in which progress
-        changed, report which slot it has and how far its files are on the queue."""
+        changed, report which slot it has and how far its files are on the queue.
+        Sample shards also report elapsed test time during long-running cases."""
         python, env, start = sys.executable, environ(unset_env), time.monotonic()
         env["PYTORCH_TEST_RUN_EVERYTHING_IN_SERIAL"] = "1"
         if slots > 1:
@@ -895,6 +957,10 @@ class Worker:
                     for nodeid in nodeids
                 }
                 watch = Watch(reports, Path(printed.name), names)
+                if sample:
+                    watch.sample = Sample(
+                        Counter(identity(nid) for ids in tests.values() for nid in ids)
+                    )
                 began = time.monotonic()
                 memory, busy = 0, 0.0
                 code: int | None = None
@@ -957,7 +1023,18 @@ class Worker:
                                     last_tell = now
                                     memory = max(memory, in_use())
                                     with contextlib.suppress(Exception):  # as above
-                                        if seen != last:
+                                        if watch.sample and (active or seen[0]):
+                                            seconds = watch.sample.seconds(active)
+                                            word = (
+                                                shard,
+                                                container,
+                                                mine,
+                                                *seen,
+                                                seconds,
+                                            )
+                                            told.put(word, block=False)
+                                            last = seen
+                                        elif seen != last:
                                             told.put(
                                                 (shard, container, mine, *seen),
                                                 block=False,
@@ -972,6 +1049,8 @@ class Worker:
                         if process.returncode is None:
                             kill_tree(process, hard_root=True)
                     if gave_up:
+                        if watch.sample:
+                            watch.look()
                         break
                     watch.look()
                     if stalled:
@@ -1042,7 +1121,7 @@ class Worker:
                 printed.seek(0)
                 said = gzip.compress(printed.read())
             found = sorted(reports.glob("*.jsonl"))
-            return {
+            result: Ran = {
                 "shard": shard,
                 "code": code,
                 "reports": {path.name: path.read_text() for path in found},
@@ -1053,6 +1132,9 @@ class Worker:
                 "memory": memory,
                 "gpu_memory": max(on_gpus, default=0),
             }
+            if watch.sample:
+                result["sample_seconds"] = watch.sample.seconds()
+            return result
 
 
 # Separate Modal classes sharing Worker's implementation so test.py can run
