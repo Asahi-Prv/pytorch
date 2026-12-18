@@ -1117,6 +1117,27 @@ class TestUnaryUfuncs(TestCase):
         actual = getattr(torch.ops.aten, f"{op}_backward")(grad, out)
         self.assertEqual(actual, expected.to(dtype), atol=0, rtol=0)
 
+    @onlyAccelerator
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    def test_tanh_backward_layout_invariance(self, device, dtype):
+        # Contiguous vectorized, scalar tail, unaligned unrolled, and
+        # non-contiguous paths should all produce bitwise-identical results.
+        grad = torch.randn(32, 257, device=device, dtype=dtype)
+        out = torch.tanh(torch.randn(32, 257, device=device, dtype=dtype))
+
+        grad_nc, out_nc = grad[:, :256], out[:, :256]
+        res_nc = torch.ops.aten.tanh_backward(grad_nc, out_nc)
+        res_c = torch.ops.aten.tanh_backward(grad_nc.contiguous(), out_nc.contiguous())
+        res_row = torch.ops.aten.tanh_backward(grad_nc[:1], out_nc[:1])
+        self.assertEqual(res_nc, res_c, atol=0, rtol=0)
+        self.assertEqual(res_nc[:1], res_row, atol=0, rtol=0)
+
+        grad_1d = grad.reshape(-1)
+        out_1d = out.reshape(-1)
+        res_aligned = torch.ops.aten.tanh_backward(grad_1d, out_1d)
+        res_unaligned = torch.ops.aten.tanh_backward(grad_1d[1:], out_1d[1:])
+        self.assertEqual(res_unaligned, res_aligned[1:], atol=0, rtol=0)
+
     @skipIfNoSciPy
     @dtypes(torch.float, torch.double)
     def test_silu(self, device, dtype):
